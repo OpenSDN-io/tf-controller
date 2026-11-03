@@ -2996,6 +2996,106 @@ class TestIpAlloc(test_case.ApiServerTestCase):
         self._vnc_lib.project_delete(id=project.uuid)
     #end
 
+    def test_v4_ip_allocation_exhaust_with_subnet_uuid(self):
+        project = Project('v4-proj-%s' % self.id(), Domain())
+        self._vnc_lib.project_create(project)
+        ipam = NetworkIpam('default-network-ipam', project, IpamType("dhcp"))
+        self._vnc_lib.network_ipam_create(ipam)
+        vn = VirtualNetwork('v4-vn', project)
+        vn.add_network_ipam(ipam, VnSubnetsType(
+            [IpamSubnetType(subnet=SubnetType('11.1.1.0', 29))]))
+        self._vnc_lib.virtual_network_create(vn)
+        vn = self._vnc_lib.virtual_network_read(id=vn.uuid)
+        subnet_uuid = \
+            vn.network_ipam_refs[0]['attr'].ipam_subnets[0].subnet_uuid
+
+        def create_iip():
+            iip = InstanceIp(name=str(uuid.uuid4()), instance_ip_family='v4')
+            iip.set_virtual_network(vn)
+            iip.set_subnet_uuid(subnet_uuid)
+            iip_id = self._vnc_lib.instance_ip_create(iip)
+            iip = self._vnc_lib.instance_ip_read(id=iip_id)
+            return iip_id, iip.get_instance_ip_address()
+
+        allocated = [create_iip() for _ in range(4)]
+        addrs = [addr for _, addr in allocated]
+        self.assertNotIn(None, addrs)
+        self.assertEqual(len(set(addrs)), 4)
+
+        with ExpectedException(BadRequest, '.*has exhausted subnet.*'):
+            create_iip()
+
+        for iip_id, _ in allocated:
+            self._vnc_lib.instance_ip_delete(id=iip_id)
+        self._vnc_lib.virtual_network_delete(id=vn.uuid)
+        self._vnc_lib.network_ipam_delete(id=ipam.uuid)
+        self._vnc_lib.project_delete(id=project.uuid)
+
+    def test_ip_allocation_ipam_exhaust(self):
+        project = Project('v4-proj-%s' % self.id(), Domain())
+        self._vnc_lib.project_create(project)
+        ipam = NetworkIpam(
+            'flat-ipam', project, ipam_subnet_method='flat-subnet',
+            ipam_subnets=IpamSubnets(
+                [IpamSubnetType(subnet=SubnetType('11.1.1.0', 29))]))
+        self._vnc_lib.network_ipam_create(ipam)
+
+        def create_iip():
+            iip = InstanceIp(name=str(uuid.uuid4()), instance_ip_family='v4')
+            iip.add_network_ipam(ipam)
+            iip_id = self._vnc_lib.instance_ip_create(iip)
+            iip = self._vnc_lib.instance_ip_read(id=iip_id)
+            return iip_id, iip.get_instance_ip_address()
+
+        allocated = [create_iip() for _ in range(4)]
+        self.assertNotIn(None, [addr for _, addr in allocated])
+
+        with ExpectedException(BadRequest, '.*has exhausted subnet.*'):
+            create_iip()
+
+        for iip_id, _ in allocated:
+            self._vnc_lib.instance_ip_delete(id=iip_id)
+        self._vnc_lib.network_ipam_delete(id=ipam.uuid)
+        self._vnc_lib.project_delete(id=project.uuid)
+
+    def test_floating_ip_pool_uses_subnets_in_order(self):
+        project = Project('v4-proj-%s' % self.id(), Domain())
+        self._vnc_lib.project_create(project)
+        ipam = NetworkIpam('default-network-ipam', project, IpamType("dhcp"))
+        self._vnc_lib.network_ipam_create(ipam)
+        vn = VirtualNetwork('v4-vn', project)
+        vn.add_network_ipam(ipam, VnSubnetsType(
+            [IpamSubnetType(subnet=SubnetType('11.1.1.0', 29)),
+             IpamSubnetType(subnet=SubnetType('12.1.1.0', 29))]))
+        self._vnc_lib.virtual_network_create(vn)
+        vn = self._vnc_lib.virtual_network_read(id=vn.uuid)
+        subnets = {s.subnet.ip_prefix: s.subnet_uuid for s in
+                   vn.network_ipam_refs[0]['attr'].ipam_subnets}
+
+        pool = FloatingIpPool(
+            'fip-pool', parent_obj=vn,
+            floating_ip_pool_subnets=FloatingIpPoolSubnetType(
+                subnet_uuid=[subnets['11.1.1.0'], subnets['12.1.1.0']]))
+        self._vnc_lib.floating_ip_pool_create(pool)
+
+        fip_ids = []
+        addrs = []
+        for _ in range(5):
+            fip = FloatingIp(str(uuid.uuid4()), pool)
+            fip.add_project(project)
+            fip_ids.append(self._vnc_lib.floating_ip_create(fip))
+            addrs.append(self._vnc_lib.floating_ip_read(
+                id=fip_ids[-1]).get_floating_ip_address())
+        self.assertEqual([addr.split('.')[0] for addr in addrs],
+                         ['11'] * 4 + ['12'])
+
+        for fip_id in fip_ids:
+            self._vnc_lib.floating_ip_delete(id=fip_id)
+        self._vnc_lib.floating_ip_pool_delete(id=pool.uuid)
+        self._vnc_lib.virtual_network_delete(id=vn.uuid)
+        self._vnc_lib.network_ipam_delete(id=ipam.uuid)
+        self._vnc_lib.project_delete(id=project.uuid)
+
     def test_req_ip_allocation(self):
         # Create Project
         project = Project('my-v4-v6-req-ip-proj-%s' %(self.id()), Domain())

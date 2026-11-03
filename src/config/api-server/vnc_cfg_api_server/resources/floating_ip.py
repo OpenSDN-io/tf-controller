@@ -8,6 +8,7 @@ from vnc_api.gen.resource_common import FloatingIp
 
 from vnc_cfg_api_server.context import get_context
 from vnc_cfg_api_server.resources._resource_base import ResourceMixin
+from vnc_cfg_api_server.vnc_addr_mgmt import AddrMgmtSubnetExhausted
 
 
 class FloatingIpServer(ResourceMixin, FloatingIp):
@@ -97,14 +98,15 @@ class FloatingIpServer(ResourceMixin, FloatingIp):
                             asked_ip_version=req_ip_version,
                             alloc_id=obj_dict['uuid'])
 
-                    except cls.addr_mgmt.AddrMgmtSubnetExhausted:
+                    except AddrMgmtSubnetExhausted:
                         # This subnet is exhausted. Try next subnet.
                         continue
+                    break
 
                 if not fip_addr:
                     # Floating-ip could not be allocated from any of the
                     # configured subnets. Raise an exception.
-                    raise cls.addr_mgmt.AddrMgmtSubnetExhausted(
+                    raise AddrMgmtSubnetExhausted(
                         vn_fq_name, subnets_tried)
 
             def undo():

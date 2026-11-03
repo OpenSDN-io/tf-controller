@@ -2032,7 +2032,7 @@ class AddrMgmt(object):
             except cfgm_common.exceptions.ResourceExhaustionError as e:
                 continue
 
-            if ip_addr is not None or subnet_uuid:
+            if ip_addr is not None:
                 return (ip_addr, sn_uuid, None)
 
         if subnet_uuid:
@@ -2056,9 +2056,12 @@ class AddrMgmt(object):
             # where instace_ip is directly referencing ipam
             # for internal ip address
             sn_uuid = None
-            ip_addr, _, _ = \
+            ip_addr, subnets_tried, _ = \
                 self._ipam_ip_alloc(ipam_refs[0], sn_uuid, sub,
                         asked_ip_addr, asked_ip_version, alloc_id)
+            if ip_addr is None:
+                raise AddrMgmtSubnetExhausted(ipam_refs[0]['to'],
+                                              subnets_tried)
             return (ip_addr, sn_uuid, None)
 
         if ipam_refs and alloc_pools:
