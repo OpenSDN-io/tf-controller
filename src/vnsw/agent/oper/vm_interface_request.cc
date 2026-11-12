@@ -354,7 +354,9 @@ bool VmInterface::CopyConfig(const InterfaceTable *table,
             ret = true;
         }
 
-        val = vn ? vn->bridging() : false;
+        // L2 state follows l2_routes_enabled(): it outlives bridging() by
+        // the grace period after L2L3 -> L3-only switch
+        val = vn ? vn->l2_routes_enabled() : false;
         if (vmi_type_ == VHOST) {
             //Bridging not supported on VHOST vmi
             val = false;

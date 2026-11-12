@@ -946,6 +946,9 @@ int main(int argc, char *argv[]) {
 
     // Disable MVPN mode for normal IGMP testing.
     agent->params()->set_mvpn_ipv4_enable(false);
+     // Tests switch VN to L3-only and expect L2 state to go away at once,
+    // i.e. without the grace period.
+    VnEntry::set_l2_grace_period_msecs(0);
 
     int ret = RUN_ALL_TESTS();
     client->WaitForIdle();

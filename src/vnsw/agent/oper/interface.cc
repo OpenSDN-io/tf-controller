@@ -395,10 +395,15 @@ bool InterfaceTable::L2VmInterfaceWalk(DBTablePartBase *partition,
         return true;
     }
 
-    VmInterfaceGlobalVrouterData data(vn->bridging(),
+    VmInterfaceGlobalVrouterData data(vn->l2_routes_enabled(),
                                  vn->layer3_forwarding(),
                                  vn->GetVxLanId());
-    vm_intf->Resync(this, &data);
+    // Resync modifies the VMI in place, so DB listeners (e.g. ksync, which
+    // programs the vif flags) have to be notified explicitly, otherwise they
+    // never see the new bridging/l2_active state.
+    if (vm_intf->Resync(this, &data)) {
+        partition->Notify(entry);
+    }
     return true;
 }
 

@@ -493,7 +493,8 @@ uint16_t Icmpv6Handler::FillNeighborAdvertisement(uint8_t *buf,
                                                   uint8_t *dip, uint8_t *sip,
                                                   const Ip6Address &target,
                                                   const MacAddress &dmac,
-                                                  bool solicited) {
+                                                  bool solicited,
+                                                  bool override_flag) {
     nd_neighbor_advert *icmp = (nd_neighbor_advert *)buf;
     icmp->nd_na_type = ND_NEIGHBOR_ADVERT;
     icmp->nd_na_code = 0;
@@ -502,6 +503,8 @@ uint16_t Icmpv6Handler::FillNeighborAdvertisement(uint8_t *buf,
     memcpy(icmp->nd_na_target.s6_addr, target.to_bytes().data(), 16);
     if (solicited)
         icmp->nd_na_flags_reserved |= ND_NA_FLAG_SOLICITED;
+    if (override_flag)
+        icmp->nd_na_flags_reserved |= ND_NA_FLAG_OVERRIDE;
     uint16_t offset = sizeof(nd_neighbor_advert);
 
     // add source linklayer address information
@@ -583,6 +586,34 @@ void Icmpv6Handler::SendNeighborAdvert(const Ip6Address &sip,
     memcpy(dip, ip.to_bytes().data(), sizeof(dip));
     uint16_t len = FillNeighborAdvertisement((uint8_t *)icmp_, &dip[0], &source_ip[0],
                                              tip, dmac, solicited);
+    icmp_len_ = len;
+    SendIcmpv6Response(itf, vrf, source_ip, &dip[0], dmac, len);
+}
+
+void Icmpv6Handler::SendGratuitousNeighborAdvert(const Ip6Address &target,
+                                                 const MacAddress &target_mac,
+                                                 const MacAddress &dmac,
+                                                 uint32_t itf, uint32_t vrf) {
+    if (pkt_info_->packet_buffer() == NULL) {
+        pkt_info_->AllocPacketBuffer(agent(), PktHandler::ICMPV6, ICMP_PKT_SIZE,
+                                     0);
+    }
+
+    char *buf = (char *)pkt_info_->pkt;
+    memset(buf, 0, pkt_info_->max_pkt_len);
+    pkt_info_->eth = (struct ether_header *)buf;
+    pkt_info_->ip6 = (ip6_hdr *)(pkt_info_->pkt + sizeof(struct ether_header));
+    icmp_ = pkt_info_->transp.icmp6 =
+            (icmp6_hdr *)(pkt_info_->pkt + sizeof(struct ether_header) +
+                          sizeof(ip6_hdr));
+    uint8_t dip[16], source_ip[16];
+    memcpy(source_ip, target.to_bytes().data(), sizeof(source_ip));
+    boost::system::error_code ec;
+    Ip6Address all_nodes = Ip6Address::from_string(IPV6_ALL_NODES_ADDRESS, ec);
+    memcpy(dip, all_nodes.to_bytes().data(), sizeof(dip));
+    uint16_t len = FillNeighborAdvertisement((uint8_t *)icmp_, &dip[0],
+                                             &source_ip[0], target, target_mac,
+                                             false, true);
     icmp_len_ = len;
     SendIcmpv6Response(itf, vrf, source_ip, &dip[0], dmac, len);
 }

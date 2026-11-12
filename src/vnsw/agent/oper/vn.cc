@@ -4,6 +4,9 @@
  */
 
 #include <algorithm>
+#include <base/logging.h>
+#include <base/task.h>
+#include <base/timer.h>
 #include <boost/uuid/uuid_io.hpp>
 #include <cmn/agent_cmn.h>
 
@@ -88,7 +91,8 @@ bool VnIpam::IsSubnetMember(const IpAddress &ip) const {
 VnEntry::VnEntry(Agent *agent, boost::uuids::uuid id) :
     AgentOperDBEntry(), agent_(agent), uuid_(id), vrf_(NULL, this),
     vxlan_id_(0), vnid_(0), active_vxlan_id_(0), bridging_(true),
-    layer3_forwarding_(true), admin_state_(true), table_label_(0),
+    layer3_forwarding_(true), fwd_mode_valid_(false), l2_grace_(false),
+    l2_grace_timer_(NULL), admin_state_(true), table_label_(0),    
     enable_rpf_(true), flood_unknown_unicast_(false),
     forwarding_mode_(Agent::L2_L3), mirror_destination_(false),
     underlay_forwarding_(false), vxlan_routing_vn_(false),
@@ -97,6 +101,57 @@ VnEntry::VnEntry(Agent *agent, boost::uuids::uuid id) :
 }
 
 VnEntry::~VnEntry() {
+    if (l2_grace_timer_) {
+        l2_grace_timer_->Cancel();
+        TimerManager::DeleteTimer(l2_grace_timer_);
+        l2_grace_timer_ = NULL;
+    }
+}
+
+// Time during which L2 routes are kept after a VN is switched from L2L3 to
+// L3-only. Guests still hold the real MACs of their neighbours in the ARP
+// cache; L2 routes keep that traffic flowing until the entries are refreshed
+// with the vrouter MAC (ARP requests are already proxied with it).
+std::atomic<uint32_t> VnEntry::l2_grace_period_msecs_(120 * 1000);
+
+void VnEntry::StartL2Grace(Agent *agent) {
+    uint32_t period = l2_grace_period_msecs_;
+    if (period == 0) {
+        // grace disabled, L2 state goes away together with bridging
+        l2_grace_ = false;
+        return;
+    }
+    LOG(INFO, "VN " << GetName() << ": L2 grace period started, " << period
+        << " msecs");
+    l2_grace_ = true;
+    if (l2_grace_timer_ == NULL) {
+        int task_id = TaskScheduler::GetInstance()->GetTaskId("db::DBTable");
+        l2_grace_timer_ = TimerManager::CreateTimer
+            (*(agent->event_manager()->io_service()), "VN L2 grace",
+             task_id, 0);
+    }
+    l2_grace_timer_->Cancel();
+    l2_grace_timer_->Start(period,
+                            boost::bind(&VnEntry::L2GraceExpired, this));
+}
+
+void VnEntry::CancelL2Grace() {
+    if (l2_grace_) {
+        LOG(INFO, "VN " << GetName() << ": L2 grace period cancelled");
+    }
+    l2_grace_ = false;
+    if (l2_grace_timer_) {
+        l2_grace_timer_->Cancel();
+    }
+}
+
+bool VnEntry::L2GraceExpired() {
+    LOG(INFO, "VN " << GetName() << ": L2 grace period expired");
+    l2_grace_ = false;
+    // Nothing changed in config, so VMIs have to be resynced explicitly to
+    // pick up the new l2_routes_enabled() and remove L2 state.
+    agent_->interface_table()->GlobalVrouterConfigChanged();
+    return false;
 }
 
 bool VnEntry::IsLess(const DBEntry &rhs) const {
@@ -360,9 +415,17 @@ bool VnEntry::UpdateForwardingMode(Agent *agent) {
 
     bool bridging = (forwarding_mode == Agent::L3) ? false : true;
     if (bridging != bridging_) {
+        bool was_bridging = bridging_;
         bridging_ = bridging;
         ret = true;
+        if (bridging_) {
+            CancelL2Grace();
+        } else if (was_bridging && fwd_mode_valid_ && layer3_forwarding_) {
+            // L2L3 -> L3-only: keep L2 routes for a while
+            StartL2Grace(agent);
+        }
     }
+    fwd_mode_valid_ = true;
 
     return ret;
 }

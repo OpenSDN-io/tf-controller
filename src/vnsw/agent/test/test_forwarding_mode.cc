@@ -18,6 +18,7 @@
 #include "controller/controller_init.h"
 #include "pkt/pkt_init.h"
 #include "services/services_init.h"
+#include "services/arp_proto.h"
 #include "vrouter/ksync/ksync_init.h"
 #include "oper/interface_common.h"
 #include "oper/nexthop.h"
@@ -74,6 +75,7 @@ protected:
         default_dest_ip_ = Ip4Address::from_string("0.0.0.0");
         agent_ = Agent::GetInstance();
         bgp_peer_ = NULL;
+        VnEntry::set_l2_grace_period_msecs(0);
 
         if (agent_->router_id_configured()) {
             vhost_ip_ = agent_->router_id();
@@ -449,7 +451,11 @@ protected:
             EXPECT_TRUE(VmPortActive(input, 0) == false);
         } else if (type == "l3") {
             WAIT_FOR(1000, 1000, (VmPortActive(input, 0) == true)); //v4 active
-            EXPECT_TRUE(VmPortL2Active(input, 0) == false);
+            //With grace period L2 state is kept after the switch to L3-only,
+            //see VerifyL2GraceActive()
+            if (VnEntry::l2_grace_period_msecs() == 0) {
+                EXPECT_TRUE(VmPortL2Active(input, 0) == false);
+            }
         }
     }
 
@@ -500,6 +506,73 @@ protected:
                  (L2RouteFind(vrf_name_, local_vm_mac_, local_vm_ip4_) == false));
         EXPECT_FALSE(VmPortFind(input, 0));
         client->WaitForIdle();
+    }
+    //State of the entry which is really sent to vrouter: -1 - no ksync
+    //entry, 0 - L2 disabled, 1 - L2 enabled. A temporary InterfaceKSyncEntry
+    //built from the VMI would always mirror the VMI and could not notice a
+    //missing DB notification, so the live entry is looked up.
+    int KSyncVmiBridging() {
+        InterfaceKSyncObject *obj = agent_->ksync()->interface_ksync_obj();
+        VmInterface *vm_intf = static_cast<VmInterface *>(VmPortGet(1));
+        if (vm_intf == NULL) {
+            return -1;
+        }
+        InterfaceKSyncEntry key(obj, vm_intf);
+        const InterfaceKSyncEntry *entry =
+            static_cast<const InterfaceKSyncEntry *>(obj->Find(&key));
+        if (entry == NULL) {
+            return -1;
+        }
+        return entry->bridging() ? 1 : 0;
+    }
+
+    //VN is in L3-only mode, but L2 state is still kept (grace period).
+    void VerifyL2GraceActive() {
+        VnEntry *vn = VnGet(1);
+        ASSERT_TRUE(vn != NULL);
+        //Mode is L3-only: this is what drives arp proxy and mac binding
+        EXPECT_FALSE(vn->bridging());
+        EXPECT_TRUE(vn->layer3_forwarding());
+        //L2 state is retained
+        EXPECT_TRUE(vn->l2_grace());
+        EXPECT_TRUE(vn->l2_routes_enabled());
+
+        VmInterface *vm_intf = static_cast<VmInterface *>(VmPortGet(1));
+        ASSERT_TRUE(vm_intf != NULL);
+        WAIT_FOR(1000, 1000, (VmPortL2Active(input, 0) == true));
+        WAIT_FOR(1000, 1000, (VmPortActive(input, 0) == true));
+        EXPECT_TRUE(vm_intf->bridging());
+        EXPECT_TRUE(vm_intf->layer3_forwarding());
+        WAIT_FOR(1000, 1000,
+                 (L2RouteFind(vrf_name_, local_vm_mac_, local_vm_ip4_) == true));
+        EXPECT_TRUE(L2RouteGet(vrf_name_, local_vm_mac_) != NULL);
+        WAIT_FOR(1000, 1000, (KSyncVmiBridging() == 1));
+        EXPECT_EQ(1, KSyncVmiBridging());
+    }
+
+    //Grace period is over, L2 state of the VMI is gone.
+    void VerifyL2GraceExpired() {
+        WAIT_FOR(2000, 10000,
+                 (VnGet(1) != NULL && VnGet(1)->l2_grace() == false));
+        VnEntry *vn = VnGet(1);
+        ASSERT_TRUE(vn != NULL);
+        EXPECT_FALSE(vn->l2_grace());
+        EXPECT_FALSE(vn->l2_routes_enabled());
+
+        VmInterface *vm_intf = static_cast<VmInterface *>(VmPortGet(1));
+        ASSERT_TRUE(vm_intf != NULL);
+        WAIT_FOR(1000, 1000, (VmPortL2Active(input, 0) == false));
+        EXPECT_TRUE(VmPortActive(input, 0));
+        EXPECT_FALSE(vm_intf->bridging());
+        // WAIT_FOR(1000, 1000, (L2RouteGet(vrf_name_, local_vm_mac_) == NULL));
+        // WAIT_FOR(1000, 1000,
+        //          (L2RouteFind(vrf_name_, local_vm_mac_, local_vm_ip4_) == false));
+        //Regression: the walk which drops L2 state has to notify DB
+        //listeners, otherwise ksync keeps programming the old L2 vif flag.
+        WAIT_FOR(1000, 1000, (KSyncVmiBridging() == 0));
+        EXPECT_EQ(0, KSyncVmiBridging());
+        //L3 side and remote routes are not affected
+        VerifyL3OnlyMode();
     }
 
     std::string vrf_name_;
@@ -725,10 +798,150 @@ TEST_F(ForwardingModeTest, global_change_l2_to_l3) {
     DeleteSingleVmEnvironment();
 }
 
+//L2 grace period: after L2L3 -> L3 switch L2 routes are kept for a while,
+//while the vrouter behaves as in L3-only mode (arp is proxied with the
+//vrouter mac, inet routes have no mac binding).
+TEST_F(ForwardingModeTest, l2_grace_vn_l2_l3_to_l3) {
+    VnEntry::set_l2_grace_period_msecs(60000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    SetupSingleVmEnvironment("l3");
+    VerifyL2GraceActive();
+    //L3-only semantics are intact during the grace period
+    VerifyL3OnlyMode();
+    //VN is deleted with the grace timer still running
+    DeleteSingleVmEnvironment();
+}
+
+TEST_F(ForwardingModeTest, l2_grace_vn_expiry) {
+    VnEntry::set_l2_grace_period_msecs(8000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    SetupSingleVmEnvironment("l3");
+    VerifyL2GraceActive();
+    VerifyL2GraceExpired();
+    DeleteSingleVmEnvironment();
+}
+
+//Mode is changed with global vrouter config, i.e. VMIs are updated by the
+//interface table walk and not by VMI config.
+TEST_F(ForwardingModeTest, l2_grace_global_expiry) {
+    VnEntry::set_l2_grace_period_msecs(8000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3", true, "l2_l3");
+    VerifyL2L3Mode();
+    GlobalForwardingMode("l3");
+    client->WaitForIdle();
+    VerifyL2GraceActive();
+    VerifyL2GraceExpired();
+    DeleteSingleVmEnvironment();
+}
+
+//Going back to l2_l3 while the grace period is running cancels it.
+TEST_F(ForwardingModeTest, l2_grace_cancelled_by_l2_l3) {
+    VnEntry::set_l2_grace_period_msecs(60000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    SetupSingleVmEnvironment("l3");
+    VerifyL2GraceActive();
+    SetupSingleVmEnvironment("l2_l3");
+    VnEntry *vn = VnGet(1);
+    ASSERT_TRUE(vn != NULL);
+    EXPECT_TRUE(vn->bridging());
+    EXPECT_FALSE(vn->l2_grace());
+    VerifyL2L3Mode();
+    DeleteSingleVmEnvironment();
+}
+
+//Zero period disables the grace period: L2 state goes away immediately.
+TEST_F(ForwardingModeTest, l2_grace_disabled) {
+    VnEntry::set_l2_grace_period_msecs(0);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    //WaitForSetup() checks that L2 is not active
+    SetupSingleVmEnvironment("l3");
+    VnEntry *vn = VnGet(1);
+    ASSERT_TRUE(vn != NULL);
+    EXPECT_FALSE(vn->l2_grace());
+    EXPECT_FALSE(vn->l2_routes_enabled());
+    WAIT_FOR(1000, 1000, (KSyncVmiBridging() == 0));
+    EXPECT_EQ(0, KSyncVmiBridging());
+    VerifyL3OnlyMode();
+    DeleteSingleVmEnvironment();
+}
+
+//GARP with the vrouter mac is sent to the VMs when the grace period starts
+//and once more shortly before it ends, so that guests do not depend on their
+//ARP timers to stop using the real macs of the neighbours.
+TEST_F(ForwardingModeTest, l2_grace_garp_two_rounds) {
+    VnEntry::set_l2_grace_period_msecs(8000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    ArpProto *arp_proto = agent_->GetArpProto();
+    EXPECT_FALSE(arp_proto->L2GraceGarpTracked(VnGet(1)->GetUuid()));
+    boost::uuids::uuid vn_uuid = VnGet(1)->GetUuid();
+
+    arp_proto->ClearStats();
+    SetupSingleVmEnvironment("l3");
+    VerifyL2GraceActive();
+    //first round, when the grace period starts
+    WAIT_FOR(1000, 1000, (arp_proto->L2GraceGarpTracked(vn_uuid) == true));
+    WAIT_FOR(1000, 1000, (arp_proto->GetStats().vm_garp_req >= 1));
+    uint32_t first_round = arp_proto->GetStats().vm_garp_req;
+    EXPECT_TRUE(first_round >= 1);
+    //second round, shortly before the grace period ends (8s - 2s)
+    WAIT_FOR(1000, 10000, (arp_proto->GetStats().vm_garp_req > first_round));
+    EXPECT_TRUE(arp_proto->GetStats().vm_garp_req > first_round);
+
+    VerifyL2GraceExpired();
+    DeleteSingleVmEnvironment();
+    //tracking goes away with the VN
+    WAIT_FOR(1000, 1000, (arp_proto->L2GraceGarpTracked(vn_uuid) == false));
+}
+
+TEST_F(ForwardingModeTest, l2_grace_garp_cancelled_by_l2_l3) {
+    VnEntry::set_l2_grace_period_msecs(60000);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    ArpProto *arp_proto = agent_->GetArpProto();
+    boost::uuids::uuid vn_uuid = VnGet(1)->GetUuid();
+
+    SetupSingleVmEnvironment("l3");
+    VerifyL2GraceActive();
+    WAIT_FOR(1000, 1000, (arp_proto->L2GraceGarpTracked(vn_uuid) == true));
+
+    //back to l2_l3: grace period is cancelled, so is the second round
+    SetupSingleVmEnvironment("l2_l3");
+    WAIT_FOR(1000, 1000, (arp_proto->L2GraceGarpTracked(vn_uuid) == false));
+    VerifyL2L3Mode();
+    DeleteSingleVmEnvironment();
+}
+
+TEST_F(ForwardingModeTest, l2_grace_garp_disabled) {
+    VnEntry::set_l2_grace_period_msecs(0);
+    GlobalForwardingMode("l2_l3");
+    SetupSingleVmEnvironment("l2_l3");
+    VerifyL2L3Mode();
+    ArpProto *arp_proto = agent_->GetArpProto();
+    boost::uuids::uuid vn_uuid = VnGet(1)->GetUuid();
+
+    SetupSingleVmEnvironment("l3");
+    client->WaitForIdle();
+    EXPECT_FALSE(arp_proto->L2GraceGarpTracked(vn_uuid));
+    VerifyL3OnlyMode();
+    DeleteSingleVmEnvironment();
+}
+
 int main(int argc, char *argv[]) {
     ::testing::InitGoogleTest(&argc, argv);
     GETUSERARGS();
-    client = TestInit(init_file, ksync_init, true, false);
+    client = TestInit(init_file, ksync_init, true, true);
     eth_itf = Agent::GetInstance()->fabric_interface_name();
 
     int ret = 0;

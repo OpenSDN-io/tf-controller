@@ -36,6 +36,15 @@ public:
     void SendNeighborSolicit(const Ip6Address &sip, const Ip6Address &dip,
                              const VmInterface *vmi, uint32_t vrf,
                              bool send_unicast=false);
+    // Unsolicited neighbor advertisement for "target" (source ip is the
+    // target itself, destination is all-nodes), with the override flag set so
+    // that an existing neighbor cache entry of the receiver is updated.
+    // "target_mac" is carried as target link-layer address, the frame is sent
+    // to "dmac".
+    void SendGratuitousNeighborAdvert(const Ip6Address &target,
+                                      const MacAddress &target_mac,
+                                      const MacAddress &dmac,
+                                      uint32_t itf, uint32_t vrf);
     friend void intrusive_ptr_add_ref(const Icmpv6Handler *p);
     friend void intrusive_ptr_release(const Icmpv6Handler *p);
 
@@ -49,7 +58,8 @@ private:
                                      const Ip6Address &prefix, uint8_t plen);
     uint16_t FillNeighborAdvertisement(uint8_t *buf, uint8_t *dip,
                                        uint8_t *sip, const Ip6Address &target,
-                                       const MacAddress &dmac, bool solicited);
+                                       const MacAddress &dmac, bool solicited,
+                                       bool override_flag = false);
     void SendRAResponse(uint32_t ifindex, uint32_t vrfindex,
                         uint8_t *src_ip, uint8_t *dest_ip,
                         const MacAddress &dest_mac,

@@ -7,6 +7,9 @@
 #define vnsw_agent_arp_proto_hpp
 
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <boost/uuid/uuid.hpp>
 
 #include "pkt/proto.h"
 #include "services/arp_handler.h"
@@ -18,6 +21,8 @@ do {                                                                        \
 } while (false)                                                             \
 
 struct ArpVrfState;
+struct L2GraceGarpCtx;
+class Timer;
 
 class ArpProto : public Proto {
 public:
@@ -186,8 +191,37 @@ public:
     DBTableBase::ListenerId interface_table_listener_id() const {
         return interface_table_listener_id_;
     }
-private:
+    // Announce the vrouter mac for the neighbours to the VMs of a VN which was
+    // moved from L2L3 to L3-only. Guests keep the real macs of the neighbours
+    // in the ARP cache. L2 routes are kept for the grace period of the VN so
+    // that traffic keeps flowing, but the cache should be refreshed
+    // deterministically, not by guest ARP timers.
+    static const uint32_t kL2GraceGarpMargin = 10 * 1000; // milli seconds
+    void SendL2GraceGarp(const boost::uuids::uuid &vn_uuid);
+    bool L2GraceGarpTracked(const boost::uuids::uuid &vn_uuid);
+ private:
     void VrfNotify(DBTablePartBase *part, DBEntryBase *entry);
+    void VnNotify(DBTablePartBase *part, DBEntryBase *entry);
+    void L2GraceGarpStop(const boost::uuids::uuid &vn_uuid);
+    void L2GraceGarpStopAll();
+    bool L2GraceGarpTimer(const boost::uuids::uuid &vn_uuid);
+    bool L2GraceGarpIntfWalk(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                             DBTablePartBase *part, DBEntryBase *entry);
+    void L2GraceGarpIntfWalkDone(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                 DBTable::DBTableWalkRef ref,
+                                 DBTableBase *table);
+    bool L2GraceGarpRouteWalk(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                              DBTablePartBase *part, DBEntryBase *entry);
+    void L2GraceGarpRouteWalkDone(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                  DBTable::DBTableWalkRef ref,
+                                  DBTableBase *table);
+    // IPv6: unsolicited neighbor advertisements, same idea as the ARP replies
+    void L2GraceGarpStartV6Walk(boost::shared_ptr<L2GraceGarpCtx> ctx);
+    bool L2GraceGarpRouteWalkV6(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                DBTablePartBase *part, DBEntryBase *entry);
+    void L2GraceGarpRouteWalkV6Done(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                    DBTable::DBTableWalkRef ref,
+                                    DBTableBase *table);
     void NextHopNotify(DBEntryBase *entry);
     void InterfaceNotify(DBEntryBase *entry);
     void SendArpIpc(ArpProto::ArpMsgType type, ArpKey &key,
@@ -204,7 +238,12 @@ private:
     DBTableBase::ListenerId vrf_table_listener_id_;
     DBTableBase::ListenerId interface_table_listener_id_;
     DBTableBase::ListenerId nexthop_table_listener_id_;
+    DBTableBase::ListenerId vn_table_listener_id_;
     InterfaceArpMap interface_arp_map_;
+    // VNs in grace period for which GARP was sent, with the timer of the
+    // second round. VnNotify() and the timers run in different tasks.
+    std::mutex l2_grace_garp_lock_;
+    std::map<boost::uuids::uuid, Timer *> l2_grace_garp_;
 
     uint16_t max_retries_;
     uint32_t retry_timeout_;   // milli seconds

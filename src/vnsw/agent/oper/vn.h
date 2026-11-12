@@ -12,6 +12,9 @@
 #include <oper/oper_db.h>
 #include <oper/oper_dhcp_options.h>
 #include <oper/agent_route_walker.h>
+#include <atomic>
+
+class Timer;
 
 class AgentRouteResync;
 
@@ -193,6 +196,19 @@ public:
     const VxLanId *vxlan_id_ref() const {return vxlan_id_ref_.get();}
     void set_bridging(bool bridging) {bridging_ = bridging;}
     bool bridging() const {return bridging_;};
+    // True while L2 state (bridge/EVPN routes, L2 flows, L2 vif flag) must
+    // be kept: either bridging is enabled or we are in the grace period
+    // after a L2L3 -> L3-only switch.
+    bool l2_routes_enabled() const {return bridging_ || l2_grace_;}
+    bool l2_grace() const {return l2_grace_;}
+    // Length of the grace period in msecs, 0 disables it. Process wide,
+    // mainly a knob for unit tests.
+    static uint32_t l2_grace_period_msecs() {
+        return l2_grace_period_msecs_;
+    }
+    static void set_l2_grace_period_msecs(uint32_t msecs) {
+        l2_grace_period_msecs_ = msecs;
+    }
     bool layer3_forwarding() const {return layer3_forwarding_;};
     void set_layer3_forwarding(bool layer3_forwarding)
     {layer3_forwarding_ = layer3_forwarding;}
@@ -277,6 +293,9 @@ private:
     bool ChangeHandler(Agent *agent, const DBRequest *req);
     bool UpdateVxlan(Agent *agent, bool op_del);
     void ResyncRoutes();
+    void StartL2Grace(Agent *agent);
+    void CancelL2Grace();
+    bool L2GraceExpired();
     bool UpdateForwardingMode(Agent *agent);
     bool ApplyAllIpam(Agent *agent, VrfEntry *old_vrf, bool del);
     bool ApplyIpam(Agent *agent, VnIpam *ipam, VrfEntry *old_vrf, bool del);
@@ -308,6 +327,13 @@ private:
     int active_vxlan_id_;
     bool bridging_;
     bool layer3_forwarding_;
+    // false until UpdateForwardingMode() ran at least once; the first
+    // computation is not a mode transition
+    bool fwd_mode_valid_;
+    // L2 state is retained for a while after L2L3 -> L3-only switch
+    std::atomic<bool> l2_grace_;
+    Timer *l2_grace_timer_;
+    static std::atomic<uint32_t> l2_grace_period_msecs_;
     bool admin_state_;
     VxLanIdRef vxlan_id_ref_;
     uint32_t table_label_;

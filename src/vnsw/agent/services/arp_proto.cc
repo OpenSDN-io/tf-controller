@@ -7,12 +7,17 @@
 #include "sandesh/sandesh.h"
 #include "base/address_util.h"
 #include "init/agent_init.h"
+#include "base/task.h"
+#include "base/timer.h"
+#include "oper/vn.h"
 #include "oper/nexthop.h"
 #include "oper/tunnel_nh.h"
 #include "oper/mirror_table.h"
 #include "oper/route_common.h"
 #include "pkt/pkt_init.h"
 #include "services/arp_proto.h"
+#include "services/icmpv6_proto.h"
+#include "services/icmpv6_handler.h"
 #include "services/services_sandesh.h"
 #include "services_init.h"
 #include "mac_learning/mac_learning_proto.h"
@@ -34,6 +39,8 @@ ArpProto::ArpProto(Agent *agent, boost::asio::io_context &io,
                                                this, _2));
     nexthop_table_listener_id_ = agent->nexthop_table()->Register(
                                  boost::bind(&ArpProto::NextHopNotify, this, _2));
+    vn_table_listener_id_ = agent->vn_table()->Register(
+                            boost::bind(&ArpProto::VnNotify, this, _1, _2));
 }
 
 ArpProto::~ArpProto() {
@@ -58,6 +65,8 @@ void ArpProto::Shutdown() {
     agent_->vrf_table()->Unregister(vrf_table_listener_id_);
     agent_->interface_table()->Unregister(interface_table_listener_id_);
     agent_->nexthop_table()->Unregister(nexthop_table_listener_id_);
+    agent_->vn_table()->Unregister(vn_table_listener_id_);
+    L2GraceGarpStopAll();
 }
 
 ProtoHandler *ArpProto::AllocProtoHandler(boost::shared_ptr<PktInfo> info,
@@ -1055,4 +1064,329 @@ bool ArpInterfaceState::WalkNotify(DBTablePartBase *partition,
                         smac, vmi->vm_mac(), evpn->prefix_address().to_v4().to_ulong(),
                         intf_->id(), intf_->vrf()->vrf_id());
     return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// GARP towards VMs during the L2 grace period of a VN
+//
+// When a VN moves from L2L3 to L3-only the vrouter proxies ARP with its own
+// mac, but guests still have the real macs of their neighbours cached. L2
+// routes are kept during the grace period (see VnEntry::l2_grace()), so the
+// cached entries keep working. To not depend on guest ARP timers, every VM
+// of the VN gets an unsolicited ARP reply with the vrouter mac for every
+// neighbour. It is sent when the grace period starts and once more shortly
+// before it ends.
+/////////////////////////////////////////////////////////////////////////////
+struct L2GraceGarpTarget {
+    uint32_t intf_id;
+    uint32_t vrf_id;
+    Ip4Address ip;
+    Ip6Address ip6;
+    bool ipv4;
+    bool ipv6;
+    MacAddress vm_mac;
+    MacAddress router_mac;
+};
+
+struct L2GraceGarpCtx {
+    boost::uuids::uuid vn_uuid;
+    // keeps the VRF, and with it the route table, alive during the walk
+    VrfEntryRef vrf;
+    std::vector<VnIpam> ipam;
+    // interface table walk runs in all partitions in parallel
+    std::mutex targets_lock;
+    std::vector<L2GraceGarpTarget> targets;
+};
+
+void ArpProto::VnNotify(DBTablePartBase *part, DBEntryBase *entry) {
+    VnEntry *vn = static_cast<VnEntry *>(entry);
+    const boost::uuids::uuid uuid = vn->GetUuid();
+
+    if (vn->IsDeleted() || !vn->l2_grace()) {
+        L2GraceGarpStop(uuid);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(l2_grace_garp_lock_);
+        if (l2_grace_garp_.find(uuid) != l2_grace_garp_.end()) {
+            // already announced in this grace period
+            return;
+        }
+
+        uint32_t period = VnEntry::l2_grace_period_msecs();
+        // std::min takes references, copy the constant so that it is not
+        // odr-used (the class has no out-of-line definition for it)
+        uint32_t margin = kL2GraceGarpMargin;
+        margin = std::min<uint32_t>(margin, period / 4);
+        Timer *timer = TimerManager::CreateTimer
+            (*(agent_->event_manager()->io_service()), "ARP L2 grace GARP",
+             TaskScheduler::GetInstance()->GetTaskId("db::DBTable"), 0);
+        timer->Start(period - margin,
+                     boost::bind(&ArpProto::L2GraceGarpTimer, this, uuid));
+        l2_grace_garp_[uuid] = timer;
+    }
+
+    SendL2GraceGarp(uuid);
+}
+
+bool ArpProto::L2GraceGarpTracked(const boost::uuids::uuid &vn_uuid) {
+    std::lock_guard<std::mutex> guard(l2_grace_garp_lock_);
+    return l2_grace_garp_.find(vn_uuid) != l2_grace_garp_.end();
+}
+
+void ArpProto::L2GraceGarpStop(const boost::uuids::uuid &vn_uuid) {
+    Timer *timer = NULL;
+    {
+        std::lock_guard<std::mutex> guard(l2_grace_garp_lock_);
+        std::map<boost::uuids::uuid, Timer *>::iterator it =
+            l2_grace_garp_.find(vn_uuid);
+        if (it == l2_grace_garp_.end()) {
+            return;
+        }
+        timer = it->second;
+        l2_grace_garp_.erase(it);
+    }
+    if (timer) {
+        timer->Cancel();
+        TimerManager::DeleteTimer(timer);
+    }
+}
+
+void ArpProto::L2GraceGarpStopAll() {
+    std::map<boost::uuids::uuid, Timer *> timers;
+    {
+        std::lock_guard<std::mutex> guard(l2_grace_garp_lock_);
+        timers.swap(l2_grace_garp_);
+    }
+    for (std::map<boost::uuids::uuid, Timer *>::iterator it = timers.begin();
+         it != timers.end(); ++it) {
+        if (it->second) {
+            it->second->Cancel();
+            TimerManager::DeleteTimer(it->second);
+        }
+    }
+}
+
+// Second round, shortly before the grace period ends. The timer is not
+// deleted here (it is the one running); it goes away together with the
+// tracking entry, see L2GraceGarpStop().
+bool ArpProto::L2GraceGarpTimer(const boost::uuids::uuid &vn_uuid) {
+    VnEntry *vn = agent_->vn_table()->Find(vn_uuid);
+    if (vn != NULL && !vn->IsDeleted() && vn->l2_grace()) {
+        SendL2GraceGarp(vn_uuid);
+    }
+    return false;
+}
+
+// Step 1: collect the active VMIs of the VN
+void ArpProto::SendL2GraceGarp(const boost::uuids::uuid &vn_uuid) {
+    boost::shared_ptr<L2GraceGarpCtx> ctx(new L2GraceGarpCtx());
+    ctx->vn_uuid = vn_uuid;
+
+    InterfaceTable *table = agent_->interface_table();
+    DBTable::DBTableWalkRef ref = table->AllocWalker(
+        boost::bind(&ArpProto::L2GraceGarpIntfWalk, this, ctx, _1, _2),
+        boost::bind(&ArpProto::L2GraceGarpIntfWalkDone, this, ctx, _1, _2));
+    table->WalkTable(ref);
+}
+
+bool ArpProto::L2GraceGarpIntfWalk(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                   DBTablePartBase *part,
+                                   DBEntryBase *entry) {
+    const Interface *intf = static_cast<const Interface *>(entry);
+    if (intf->type() != Interface::VM_INTERFACE || intf->IsDeleted()) {
+        return true;
+    }
+
+    const VmInterface *vmi = static_cast<const VmInterface *>(intf);
+    if (!vmi->IsActive() || vmi->vrf() == NULL) {
+        return true;
+    }
+    if (vmi->vn() == NULL || vmi->vn()->GetUuid() != ctx->vn_uuid) {
+        return true;
+    }
+    bool v4 = vmi->ipv4_active() && !vmi->primary_ip_addr().is_unspecified();
+    bool v6 = vmi->ipv6_active() && !vmi->primary_ip6_addr().is_unspecified();
+    if (!v4 && !v6) {
+        return true;
+    }
+
+    L2GraceGarpTarget target;
+    target.intf_id = vmi->id();
+    target.vrf_id = vmi->vrf()->vrf_id();
+    target.ipv4 = v4;
+    target.ipv6 = v6;
+    target.ip = vmi->primary_ip_addr();
+    target.ip6 = vmi->primary_ip6_addr();
+    target.vm_mac = vmi->vm_mac();
+    target.router_mac = vmi->GetVifMac(agent_);
+    std::lock_guard<std::mutex> guard(ctx->targets_lock);
+    ctx->targets.push_back(target);
+    return true;
+}
+
+// Step 2: walk the unicast routes of the VN and announce every /32 of the
+// VN subnets to the VMIs collected above
+void ArpProto::L2GraceGarpIntfWalkDone(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                       DBTable::DBTableWalkRef ref,
+                                       DBTableBase *table) {
+    static_cast<DBTable *>(table)->ReleaseWalker(ref);
+
+    if (ctx->targets.empty()) {
+        return;
+    }
+    VnEntry *vn = agent_->vn_table()->Find(ctx->vn_uuid);
+    if (vn == NULL || vn->IsDeleted() || !vn->l2_grace() ||
+        vn->GetVrf() == NULL) {
+        return;
+    }
+    ctx->vrf = vn->GetVrf();
+    ctx->ipam = vn->GetVnIpam();
+
+    bool any_v4 = false;
+    for (size_t i = 0; i < ctx->targets.size(); i++) {
+        any_v4 |= ctx->targets[i].ipv4;
+    }
+
+    InetUnicastAgentRouteTable *rt_table =
+        ctx->vrf->GetInet4UnicastRouteTable();
+    if (!any_v4 || rt_table == NULL) {
+        L2GraceGarpStartV6Walk(ctx);
+        return;
+    }
+    DBTable::DBTableWalkRef rt_ref = rt_table->AllocWalker(
+        boost::bind(&ArpProto::L2GraceGarpRouteWalk, this, ctx, _1, _2),
+        boost::bind(&ArpProto::L2GraceGarpRouteWalkDone, this, ctx, _1, _2));
+    rt_table->WalkTable(rt_ref);
+}
+
+bool ArpProto::L2GraceGarpRouteWalk(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                    DBTablePartBase *part,
+                                    DBEntryBase *entry) {
+    const InetUnicastRouteEntry *rt =
+        static_cast<const InetUnicastRouteEntry *>(entry);
+    if (rt->IsDeleted() || !rt->prefix_address().is_v4() ||
+        rt->prefix_length() != Address::kMaxV4PrefixLen ||
+        rt->GetActiveNextHop() == NULL) {
+        return true;
+    }
+
+    const Ip4Address peer = rt->prefix_address().to_v4();
+    if (peer.is_unspecified()) {
+        return true;
+    }
+
+    bool in_subnet = false;
+    for (size_t i = 0; i < ctx->ipam.size(); i++) {
+        if (ctx->ipam[i].IsV4() && ctx->ipam[i].IsSubnetMember(peer)) {
+            in_subnet = true;
+            break;
+        }
+    }
+    if (!in_subnet) {
+        return true;
+    }
+
+    for (size_t i = 0; i < ctx->targets.size(); i++) {
+        const L2GraceGarpTarget &t = ctx->targets[i];
+        if (!t.ipv4 || t.ip == peer) {
+            continue;
+        }
+
+        // Gratuitous reply (sip == tip), unicast to the VM: updates an
+        // existing ARP entry of the VM for the neighbour with the vrouter
+        // mac, nothing is learned for neighbours the VM never talked to.
+        boost::shared_ptr<PktInfo> pkt(new PktInfo(agent_, ARP_TX_BUFF_LEN,
+                                                   PktHandler::ARP, 0));
+        ArpHandler arp_handler(agent_, pkt,
+                               *(agent_->event_manager()->io_service()));
+        IncrementStatsVmGarpReq();
+        arp_handler.SendArp(ARPOP_REPLY, t.router_mac, peer.to_ulong(),
+                            t.vm_mac, t.vm_mac, peer.to_ulong(),
+                            t.intf_id, t.vrf_id);
+    }
+    return true;
+}
+
+void ArpProto::L2GraceGarpRouteWalkDone(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                        DBTable::DBTableWalkRef ref,
+                                        DBTableBase *table) {
+   static_cast<DBTable *>(table)->ReleaseWalker(ref);
+   L2GraceGarpStartV6Walk(ctx);
+}
+
+// Step 3: the same for IPv6. Unsolicited neighbor advertisement with the
+// override flag and the vrouter mac as target link-layer address is sent to
+// the VM for every /128 of the VN subnets.
+void ArpProto::L2GraceGarpStartV6Walk(boost::shared_ptr<L2GraceGarpCtx> ctx) {
+    bool any_v6 = false;
+    for (size_t i = 0; i < ctx->targets.size(); i++) {
+        any_v6 |= ctx->targets[i].ipv6;
+    }
+    if (!any_v6 || ctx->vrf.get() == NULL ||
+        agent_->icmpv6_proto() == NULL) {
+        return;
+    }
+    InetUnicastAgentRouteTable *rt_table =
+        ctx->vrf->GetInet6UnicastRouteTable();
+    if (rt_table == NULL) {
+        return;
+    }
+    DBTable::DBTableWalkRef rt_ref = rt_table->AllocWalker(
+        boost::bind(&ArpProto::L2GraceGarpRouteWalkV6, this, ctx, _1, _2),
+        boost::bind(&ArpProto::L2GraceGarpRouteWalkV6Done, this, ctx, _1, _2));
+    rt_table->WalkTable(rt_ref);
+}
+
+bool ArpProto::L2GraceGarpRouteWalkV6(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                      DBTablePartBase *part,
+                                      DBEntryBase *entry) {
+    const InetUnicastRouteEntry *rt =
+        static_cast<const InetUnicastRouteEntry *>(entry);
+    if (rt->IsDeleted() || !rt->prefix_address().is_v6() ||
+        rt->prefix_length() != Address::kMaxV6PrefixLen ||
+        rt->GetActiveNextHop() == NULL) {
+        return true;
+    }
+
+    const Ip6Address peer = rt->prefix_address().to_v6();
+    if (peer.is_unspecified() || peer.is_link_local() || peer.is_multicast()) {
+        return true;
+    }
+
+    bool in_subnet = false;
+    for (size_t i = 0; i < ctx->ipam.size(); i++) {
+        if (ctx->ipam[i].IsV6() && ctx->ipam[i].IsSubnetMember(peer)) {
+            in_subnet = true;
+            break;
+        }
+    }
+    if (!in_subnet) {
+        return true;
+    }
+
+    for (size_t i = 0; i < ctx->targets.size(); i++) {
+        const L2GraceGarpTarget &t = ctx->targets[i];
+        if (!t.ipv6 || t.ip6 == peer) {
+            continue;
+        }
+
+        boost::shared_ptr<PktInfo> pkt(new PktInfo(agent_, ICMP_PKT_SIZE,
+                                                   PktHandler::ICMPV6, 0));
+        Icmpv6Handler handler(agent_, pkt,
+                              *(agent_->event_manager()->io_service()));
+        handler.SendGratuitousNeighborAdvert(peer, t.router_mac, t.vm_mac,
+                                             t.intf_id, t.vrf_id);
+        // global counter only, per-interface counters are not safe to touch
+        // from the parallel route walk
+        agent_->icmpv6_proto()->IncrementStatsNeighborAdvertUnSolicited(NULL);
+    }
+    return true;
+}
+
+void ArpProto::L2GraceGarpRouteWalkV6Done(boost::shared_ptr<L2GraceGarpCtx> ctx,
+                                          DBTable::DBTableWalkRef ref,
+                                          DBTableBase *table) {
+    static_cast<DBTable *>(table)->ReleaseWalker(ref);
 }
