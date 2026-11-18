@@ -27,6 +27,7 @@
 #include "testing/gunit.h"
 #include "mgr/dns_mgr.h"
 #include "bind/named_config.h"
+#include "rolling_apply/test/manual_lock.h"
 
 using namespace std;
 using namespace boost::placeholders;
@@ -65,6 +66,47 @@ public:
         return GetZoneFilePath("", name);
     }
     std::string GetResolveFile() { return ""; }
+};
+
+// named is reconfigured when the test hands out the turn.
+class NamedConfigRollingTest : public NamedConfigTest {
+public:
+    NamedConfigRollingTest(const std::string &conf_dir,
+                           const std::string &conf_file) :
+        NamedConfigTest(conf_dir, conf_file), lock_(NULL) {}
+    static void Init() {
+        assert(singleton_ == NULL);
+        NamedConfigRollingTest *config =
+            new NamedConfigRollingTest(".", "named.conf");
+        singleton_ = config;
+        singleton_->Reset();
+        config->lock_ = new ManualLock();
+        config->EnableRollingReconfig(
+            config->lock_,
+            std::function<bool(const std::function<bool()> &, int,
+                               std::string *)>());
+    }
+    static void Shutdown() {
+        NamedConfigTest::Shutdown();
+        remove("./named.conf.told");
+    }
+    virtual void UpdateNamedConf(const VirtualDnsConfig *updated_vdns) {
+        NamedConfig::UpdateNamedConf(updated_vdns);
+    }
+    // "rndc reconfig": keeps what named would have loaded.
+    virtual std::string GetApplyCommand(bool *helper_script) const {
+        if (helper_script) {
+            *helper_script = false;
+        }
+        return apply_prefix_ + "cp " + named_config_file() + " " + ToldFile();
+    }
+    void set_apply_slow() { apply_prefix_ = "sleep 0.2 && "; }
+    std::string ToldFile() const { return named_config_file() + ".told"; }
+    ManualLock *lock() { return lock_; }
+
+private:
+    ManualLock *lock_;
+    std::string apply_prefix_;
 };
 
 static bool FileExists(const char *file) {
@@ -139,7 +181,7 @@ protected:
     virtual void SetUp() {
         IFMapLinkTable_Init(&db_, &db_graph_);
         vnc_cfg_Server_ModuleInit(&db_, &db_graph_);
-        NamedConfigTest::Init();
+        InitNamedConfig();
         Dns::SetDnsManager(&dns_manager_);
         dns_manager_.config_mgr_.Initialize(&db_, &db_graph_);
         dns_manager_.bind_status_.named_pid_ = 0;
@@ -149,10 +191,42 @@ protected:
         task_util::WaitForIdle();
         dns_manager_.bind_status_.named_pid_ = -1;
         dns_manager_.Shutdown();
-        NamedConfigTest::Shutdown();
+        ShutdownNamedConfig();
         // dns_manager_.GetConfigManager().Terminate();
         task_util::WaitForIdle();
         db_util::Clear(&db_);
+    }
+    virtual void InitNamedConfig() {
+        NamedConfigTest::Init();
+    }
+    virtual void ShutdownNamedConfig() {
+        NamedConfigTest::Shutdown();
+    }
+
+    size_t PendingUpdates() const {
+        return dns_manager_.pending_map_.size();
+    }
+    size_t DeportedUpdates() const {
+        return dns_manager_.dp_pending_map_.size();
+    }
+    // Runs the retransmission timer's work n times, the timer stopped.
+    void RetransmitPendingUpdates(int times) {
+        for (int i = 0; i < times; i++) {
+            dns_manager_.ResendRecordsinBatch();
+            Dns::GetEventManager()->Poll();
+        }
+    }
+    void SetRetransmission(uint16_t max_retransmissions,
+                           uint16_t interval_msec) {
+        dns_manager_.named_max_retransmissions_ = max_retransmissions;
+        dns_manager_.named_retransmission_interval_ = interval_msec;
+    }
+    // There is no named, so BindStatus would report it gone every 2 s and
+    // reset the configuration in the middle of a test.
+    void StopBindStatusTimer() {
+        while (!dns_manager_.bind_status_.status_timer_->Cancel()) {
+            task_util::WaitForIdle();
+        }
     }
     VirtualDnsRecordTraceData GetRecord(std::string vdns_server,
         std::string rec_name) {
@@ -201,6 +275,62 @@ protected:
     DBGraph db_graph_;
     DnsManager dns_manager_;
     DnsConfigParser parser_;
+};
+
+class DnsBindRollingTest : public DnsBindTest {
+protected:
+    // Each test starts with named serving one view.
+    virtual void SetUp() {
+        StopBindStatusTimer();
+        DnsBindTest::SetUp();
+        EXPECT_TRUE(parser_.Parse(BaseConfig("config")));
+        task_util::WaitForIdle();
+        TakeTurn();
+        ASSERT_TRUE(ConfHasZone(config()->ToldFile(), "base.juniper.net"));
+        ASSERT_EQ(1, config()->lock()->locks());
+    }
+    virtual void TearDown() {
+        EXPECT_TRUE(parser_.Parse(BaseConfig("delete")));
+        task_util::WaitForIdle();
+        DnsBindTest::TearDown();
+    }
+    static std::string BaseConfig(const std::string &what) {
+        return "<" + what + ">"
+            "<virtual-DNS name='base-DNS' domain='default-domain'>"
+            "<domain-name>base.juniper.net</domain-name>"
+            "<dynamic-records-from-client>0</dynamic-records-from-client>"
+            "<record-order>random</record-order>"
+            "<default-ttl-seconds>120</default-ttl-seconds>"
+            "</virtual-DNS>"
+            "</" + what + ">";
+    }
+    virtual void InitNamedConfig() {
+        NamedConfigRollingTest::Init();
+    }
+    virtual void ShutdownNamedConfig() {
+        NamedConfigRollingTest::Shutdown();
+    }
+    NamedConfigRollingTest *config() {
+        return static_cast<NamedConfigRollingTest *>(
+            NamedConfig::GetNamedConfigObject());
+    }
+    void RemoveConfig(std::string content) {
+        boost::replace_all(content, "<config>", "<delete>");
+        boost::replace_all(content, "</config>", "</delete>");
+        EXPECT_TRUE(parser_.Parse(content));
+        task_util::WaitForIdle();
+    }
+    // Hands out the turn; named is reconfigured.
+    void TakeTurn() {
+        // Otherwise a later change would take it unexpectedly.
+        ASSERT_TRUE(config()->IsReconfigPending());
+        config()->lock()->Grant();
+        TASK_UTIL_EXPECT_FALSE(config()->IsReconfigPending());
+        task_util::WaitForIdle();
+    }
+    bool ConfHasZone(const std::string &file, const std::string &zone) {
+        return FileRead(file).find("zone \"" + zone) != string::npos;
+    }
 };
 
 namespace {
@@ -1366,6 +1496,108 @@ TEST_F(DnsBindTest, RecordMigration) {
     boost::replace_all(content, "</config>", "</delete>");
     EXPECT_TRUE(parser_.Parse(content));
     task_util::WaitForIdle();
+}
+
+// The file is written at once, named is reconfigured in its turn.
+TEST_F(DnsBindRollingTest, NamedIsToldWhenItIsItsTurn) {
+    string content = FileRead("controller/src/dns/testdata/config_test_soa.xml");
+    EXPECT_TRUE(parser_.Parse(content));
+    task_util::WaitForIdle();
+    NamedConfigRollingTest *cfg = config();
+    const string zone = "soa.juniper.net";
+    const string zone_file = cfg->GetZoneFilePath(zone);
+    const string reverse_zone_file = cfg->GetZoneFilePath("3.2.1.in-addr.arpa");
+
+    EXPECT_TRUE(cfg->IsReconfigPending());
+    EXPECT_TRUE(FileExists(zone_file.c_str()));
+    EXPECT_TRUE(FileExists(reverse_zone_file.c_str()));
+    EXPECT_TRUE(ConfHasZone(cfg->named_config_file(), zone));
+    EXPECT_FALSE(ConfHasZone(cfg->ToldFile(), zone));
+
+    TakeTurn();
+    EXPECT_TRUE(ConfHasZone(cfg->ToldFile(), zone));
+
+    RemoveConfig(content);
+    EXPECT_TRUE(cfg->IsReconfigPending());
+    EXPECT_FALSE(ConfHasZone(cfg->named_config_file(), zone));
+    EXPECT_TRUE(ConfHasZone(cfg->ToldFile(), zone));
+
+    TakeTurn();
+    EXPECT_FALSE(ConfHasZone(cfg->ToldFile(), zone));
+    EXPECT_FALSE(FileExists(zone_file.c_str()));
+    EXPECT_FALSE(FileExists(reverse_zone_file.c_str()));
+}
+
+// named goes away while waiting for the turn: the reset applies at once, the
+// views come back in a turn once named is back.
+TEST_F(DnsBindRollingTest, NamedGoesAwayWhileWaitingForTheTurn) {
+    string content = FileRead("controller/src/dns/testdata/config_test_soa.xml");
+    EXPECT_TRUE(parser_.Parse(content));
+    task_util::WaitForIdle();
+    NamedConfigRollingTest *cfg = config();
+    const string zone = "soa.juniper.net";
+    const string zone_file = cfg->GetZoneFilePath(zone);
+    EXPECT_TRUE(cfg->IsReconfigPending());
+    ASSERT_TRUE(cfg->lock()->WaitUntilAsked());
+
+    cfg->Reset();
+    EXPECT_FALSE(FileExists(zone_file.c_str()));
+    EXPECT_FALSE(ConfHasZone(cfg->named_config_file(), zone));
+    EXPECT_FALSE(ConfHasZone(cfg->ToldFile(), zone));
+
+    TakeTurn();
+    EXPECT_FALSE(ConfHasZone(cfg->ToldFile(), zone));
+
+    // named is back: all views (DnsManager::UpdateAll()), in a turn.
+    cfg->AddAllViews();
+    TakeTurn();
+    EXPECT_TRUE(ConfHasZone(cfg->ToldFile(), zone));
+    EXPECT_EQ(3, cfg->lock()->locks());
+
+    RemoveConfig(content);
+    TakeTurn();
+    EXPECT_FALSE(ConfHasZone(cfg->ToldFile(), zone));
+    EXPECT_EQ(4, cfg->lock()->locks());
+}
+
+// Records of a view named has not loaded yet are kept while the turn takes;
+// the retransmission limit applies after that.
+TEST_F(DnsBindRollingTest, UpdatesOutlastTheWaitForTheTurn) {
+    SetRetransmission(2, 60000);
+    string content = FileRead("controller/src/dns/testdata/config_test_soa.xml");
+    EXPECT_TRUE(parser_.Parse(content));
+    task_util::WaitForIdle();
+    NamedConfigRollingTest *cfg = config();
+    EXPECT_TRUE(cfg->IsReconfigPending());
+    const size_t updates = PendingUpdates();
+    EXPECT_GT(updates, 0U);
+
+    RetransmitPendingUpdates(10);
+    EXPECT_EQ(updates, PendingUpdates());
+    EXPECT_EQ(0U, DeportedUpdates());
+
+    TakeTurn();
+    for (int i = 0; i < 100 && PendingUpdates() > 0; i++) {
+        RetransmitPendingUpdates(1);
+    }
+    EXPECT_EQ(0U, PendingUpdates());
+    EXPECT_EQ(updates, DeportedUpdates());
+
+    RemoveConfig(content);
+    TakeTurn();
+}
+
+// Shutdown while the command runs.
+TEST_F(DnsBindRollingTest, ShutsDownWhileNamedIsBeingTold) {
+    string content = FileRead("controller/src/dns/testdata/config_test_soa.xml");
+    EXPECT_TRUE(parser_.Parse(content));
+    task_util::WaitForIdle();
+    NamedConfigRollingTest *cfg = config();
+    ASSERT_TRUE(cfg->lock()->WaitUntilAsked());
+    RemoveConfig(content);
+
+    cfg->set_apply_slow();
+    cfg->lock()->Grant();
 }
 
 }  // namespace

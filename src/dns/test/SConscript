@@ -20,6 +20,7 @@ env.Append(LIBPATH = ['#/' + Dir('..').path,
                      ])
 
 env.Append(LIBPATH = env['TOP'] + '/schema')
+env.Append(LIBPATH = env['TOP'] + '/rolling_apply')
 env.Append(LIBPATH = env['TOP'] + '/base/test')
 env.Append(LIBPATH = env['TOP'] + '/db/test')
 env.Append(LIBPATH = env['TOP'] + '/ifmap/test')
@@ -34,6 +35,7 @@ env.Prepend(LIBS = ['dbtest', 'ifmap_vnc', 'task_test',
 
 env.Prepend(LIBS=['dns_cfg', 'cmn', 'mgr', 'agent_xmpp', 'bind_interface'])
 env.Append(LIBS=['sandesh', 'http', 'http_parser'])
+env.Append(LIBS=['rolling_apply', 'zookeeper_mt'])
 
 env.Prepend(LINKFLAGS = [
     '-Wl,--whole-archive',
@@ -52,9 +54,14 @@ env.Alias('src/dns:dns_options_test', dns_options_test)
 dns_mgr_test = env.UnitTest('dns_mgr_test', ['dns_mgr_test.cc'])
 env.Alias('src/dns:dns_mgr_test', dns_mgr_test)
 
+named_reconfig_test = env.UnitTest('named_reconfig_test',
+                                   ['named_reconfig_test.cc'])
+env.Alias('src/dns:named_reconfig_test', named_reconfig_test)
+
 test_suite = [
                 dns_bind_test,
                 dns_options_test,
+                named_reconfig_test,
              ]
 
 test = env.TestSuite('dns-test', test_suite)

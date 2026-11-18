@@ -1,0 +1,17 @@
+#
+# Copyright Contributors to the OpenSDN project
+#
+
+# -*- mode: python; -*-
+
+Import('BuildEnv')
+
+env = BuildEnv.Clone()
+
+# Blocking calls of the ZooKeeper C client (zookeeper_mt).
+env.Append(CCFLAGS = ['-DTHREADED', '-DHAVE_OPENSSL_H'])
+
+librolling_apply = env.Library('rolling_apply',
+                                ['rolling_applier.cc', 'zk_lock.cc'])
+
+env.SConscript('test/SConscript', exports='BuildEnv', duplicate = 0)

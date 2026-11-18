@@ -36,10 +36,13 @@ env.Append(LIBS=['boost_chrono'])
 env.Prepend(LIBS=['dns_cfg', 'cmn', 'mgr', 'agent_xmpp', 'bind_interface', 'dns_uve'])
 env.Append(LIBS=['sandesh', 'http', 'http_parser', 'boost_filesystem'])
 
+env.Append(LIBS=['rolling_apply', 'zookeeper_mt'])
+
 env.Append(LIBS=['rt'])
 
 libs = MapBuildDir(['base', 'db', 'ifmap', 'io', 'net', 'xml', 'schema', 'xmpp', 'bgp',
-                    'dns/bind', 'dns/cfg', 'dns/cmn', 'dns/mgr', 'dns/agent', 'dns/uve'])
+                    'dns/bind', 'dns/cfg', 'dns/cmn', 'dns/mgr', 'dns/agent', 'dns/uve',
+                    'rolling_apply'])
 env.Append(LIBPATH=libs)
 
 env.Prepend(LINKFLAGS = [

@@ -28,5 +28,6 @@ bind_interface = env.Library('bind_interface',
                                 'bind_util.cc', 
                                 'bind_resolver.cc', 
                                 'named_config.cc', 
+                                'named_reconfig.cc',
                                 'xmpp_dns_agent.cc', 
                              ])

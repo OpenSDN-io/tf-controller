@@ -12,6 +12,7 @@
 #include "base/logging.h"
 #include <base/contrail_ports.h>
 #include <bind/bind_util.h>
+#include <bind/named_reconfig.h>
 #include <cfg/dns_config.h>
 #include <mgr/dns_oper.h>
 #include "named_config.h"
@@ -42,6 +43,50 @@ void NamedConfig::Init(const std::string& named_config_dir,
 void NamedConfig::Shutdown() {
     assert(singleton_);
     delete singleton_;
+}
+
+NamedConfig::~NamedConfig() {
+    delete reconfigurer_;   // its thread calls into this object
+    singleton_ = NULL;
+}
+
+static void NamedReconfigLog(RollingApplyLevel level,
+                             const std::string &message) {
+    switch (level) {
+    case ROLLING_APPLY_INFO:
+        LOG(INFO, message);
+        break;
+    case ROLLING_APPLY_WARN:
+        LOG(WARN, message);
+        break;
+    default:
+        LOG(ERROR, message);
+        break;
+    }
+}
+
+void NamedConfig::EnableRollingReconfig(const std::string &zookeeper_servers,
+                                        const std::string &group,
+                                        const std::string &hostname,
+                                        int named_port) {
+    assert(reconfigurer_ == NULL);
+    reconfigurer_ = NamedReconfigurer::Create(
+        zookeeper_servers, group, hostname, named_port,
+        [this]() { return GetApplyCommand(NULL); }, &NamedReconfigLog);
+}
+
+void NamedConfig::EnableRollingReconfig(
+        RollingLock *lock,
+        const std::function<bool(const std::function<bool()> &, int,
+                                 std::string *)> &ready) {
+    assert(reconfigurer_ == NULL);
+    reconfigurer_ = new NamedReconfigurer(
+        lock, "", [this]() { return GetApplyCommand(NULL); }, ready,
+        &NamedReconfigLog);
+}
+
+bool NamedConfig::IsReconfigPending() const {
+    return reconfigurer_ != NULL && reconfigurer_->IsPending();
 }
 
 // Reset bind config
@@ -141,26 +186,49 @@ void NamedConfig::DelZone(const Subnet &subnet, const VirtualDnsConfig *vdns) {
 }
 
 void NamedConfig::UpdateNamedConf(const VirtualDnsConfig *updated_vdns) {
+    if (reconfigurer_ == NULL) {
+        CreateNamedConf(updated_vdns);
+        ApplyNamedConf();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(reconfigurer_->file_mutex());
     CreateNamedConf(updated_vdns);
-    sync();
+    if (reset_flag_) {
+        ApplyNamedConf();   // named is down: at once, as before
+        return;
+    }
+    // named stops answering while it reconfigures: in this server's turn.
+    reconfigurer_->Request();
+}
 
+std::string NamedConfig::GetApplyCommand(bool *helper_script) const {
+    std::stringstream str;
     ifstream pyscript("/etc/contrail/dns/applynamedconfig.py");
     if (!pyscript.good()) {
-        std::stringstream str;
         str << "/usr/bin/contrail-rndc -c " << rndc_config_file_ << " -p ";
         str << ContrailPorts::DnsRndc();
         str << " reconfig";
-        int res = system(str.str().c_str());
-        if (res) {
-            LOG(WARN, "/usr/bin/contrail-rndc command failed");
-        }
     } else {
-        std::stringstream str;
         // execute the helper script to apply named config
         str << "python3 /etc/contrail/dns/applynamedconfig.py";
-        int res = system(str.str().c_str());
-        if (res) {
+    }
+    if (helper_script) {
+        *helper_script = pyscript.good();
+    }
+    return str.str();
+}
+
+void NamedConfig::ApplyNamedConf() {
+    sync();
+
+    bool helper_script;
+    std::string command = GetApplyCommand(&helper_script);
+    int res = system(command.c_str());
+    if (res) {
+        if (helper_script) {
             LOG(ERROR, "Applying named configuration failed");
+        } else {
+            LOG(WARN, "/usr/bin/contrail-rndc command failed");
         }
     }
 }
