@@ -80,6 +80,8 @@ void DnsHandler::BuildDnsResolvers() {
         if (dns_servers.size() > 1)
             dns_port = strtoul(dns_servers[1].c_str(), NULL, 10);
         resolver->ep_.port(dns_port);
+        resolver->xid_ = 0;
+        resolver->socket_index_ = 0;
         resolver->retries_ = 0;
         std::stringstream ss;
         ss << "DnsHandlerTimer " << count;
@@ -103,6 +105,8 @@ void DnsHandler::BuildDefaultDnsResolvers() {
 
         resolver->ep_.address(def_slist[count]);
         resolver->ep_.port(DNS_SERVER_PORT);
+        resolver->xid_ = 0;
+        resolver->socket_index_ = 0;
         resolver->retries_ = 0;
         std::stringstream ss;
         ss << "DefDnsHandlerTimer " << count;
@@ -342,9 +346,11 @@ bool DnsHandler::HandleVirtualDnsRequest(const VmInterface *vmitf) {
             action_ = DnsHandler::DNS_QUERY;
             while (count < dns_resolvers_.size()) {
                 if (dns_resolvers_[count]) {
-                    uint16_t xid = dns_proto->GetTransId();
-                    if (SendDnsQuery(dns_resolvers_[count], xid) == true) {
-                        dns_proto->AddDnsQueryIndex(xid, count);
+                    uint16_t sock_idx = 0;
+                    uint16_t xid = dns_proto->GetTransId(sock_idx);
+                    if (SendDnsQuery(dns_resolvers_[count], xid, sock_idx) == true) {
+                        dns_proto->AddDnsQueryIndex(
+                            DnsProto::MakeResolverKey(sock_idx, xid), count);
                         query_success = true;
                     }
                 }
@@ -398,11 +404,12 @@ bool DnsHandler::HandleVirtualDnsRequest(const VmInterface *vmitf) {
 }
 
 bool DnsHandler::SendDnsQuery(DnsResolverInfo *resolver,
-                              uint16_t xid) {
+                              uint16_t xid, uint16_t socket_index) {
     uint8_t *pkt = NULL;
     std::size_t len = 0;
     DnsProto *dns_proto = agent()->GetDnsProto();
-    bool in_progress = dns_proto->IsDnsQueryInProgress(xid);
+    DnsProto::DnsResolverKey key = DnsProto::MakeResolverKey(socket_index, xid);
+    bool in_progress = dns_proto->IsDnsQueryInProgress(key);
     if (in_progress) {
         if (resolver->retries_ >= dns_proto->max_retries()) {
             DNS_BIND_TRACE(DnsBindTrace,
@@ -413,8 +420,10 @@ bool DnsHandler::SendDnsQuery(DnsResolverInfo *resolver,
             resolver->retries_++;
         }
     } else {
-        dns_proto->AddDnsQuery(xid, this);
+        dns_proto->AddDnsQuery(key, this);
     }
+    resolver->xid_ = xid;
+    resolver->socket_index_ = socket_index;
 
     pkt = new uint8_t[BindResolver::max_pkt_size];
     if (!default_method_) {
@@ -423,20 +432,21 @@ bool DnsHandler::SendDnsQuery(DnsResolverInfo *resolver,
     } else {
         len = BindUtil::BuildDnsQuery(pkt, xid, "", items_);
     }
-    if (BindResolver::Resolver()->DnsSend(pkt, resolver->ep_, len)) {
+    if (BindResolver::Resolver()->DnsSend(pkt, resolver->ep_, len, socket_index)) {
         DNS_BIND_TRACE(DnsBindTrace, "DNS query sent to named server : " <<
                        resolver->ep_.address().to_string() << "; xid =" <<
-                       xid << " " << DnsItemsToString(items_));
+                       xid << " sock_idx = " << socket_index << " " <<
+                       DnsItemsToString(items_));
         resolver->timer_->Cancel();
         resolver->timer_->Start(dns_proto->timeout(),
-            boost::bind(&DnsHandler::TimerExpiry, this, xid));
+            boost::bind(&DnsHandler::TimerExpiry, this, xid, socket_index));
         return true;
     }
 
 cleanup:
     dns_proto->IncrStatsDrop();
-    dns_proto->DelDnsQuery(xid);
-    dns_proto->DelDnsQueryIndex(xid);
+    dns_proto->DelDnsQuery(key);
+    dns_proto->DelDnsQueryIndex(key);
     return false;
 }
 
@@ -557,8 +567,10 @@ bool DnsHandler::HandleDefaultDnsResponse() {
 bool DnsHandler::HandleBindResponse() {
     DnsProto::DnsIpc *ipc = static_cast<DnsProto::DnsIpc *>(pkt_info_->ipc);
     uint16_t xid = ntohs(*(uint16_t *)ipc->resp);
+    DnsProto::DnsResolverKey key =
+        DnsProto::MakeResolverKey(ipc->socket_index, xid);
     DnsProto *dns_proto = agent()->GetDnsProto();
-    DnsHandler *handler = dns_proto->GetDnsQueryHandler(xid);
+    DnsHandler *handler = dns_proto->GetDnsQueryHandler(key);
     bool valid_response = false;
     if (handler) {
         dns_flags flags;
@@ -593,8 +605,8 @@ bool DnsHandler::HandleBindResponse() {
                            "Received invalid BIND response: xid = " << xid);
         }
 
-        dns_proto->DelDnsQuery(xid);
-        dns_proto->DelDnsQueryIndex(xid);
+        dns_proto->DelDnsQuery(key);
+        dns_proto->DelDnsQueryIndex(key);
 
         if (valid_response) {
             dns_proto->DelDnsQueryHandler(handler);
@@ -628,7 +640,7 @@ bool DnsHandler::HandleBindResponse() {
     } else {
         DNS_BIND_TRACE(DnsBindError, "Invalid or Response ignored xid " << xid <<
                        " received from DNS server - dropping");
-        dns_proto->DelDnsQueryIndex(xid);
+        dns_proto->DelDnsQueryIndex(key);
     }
 
     delete ipc;
@@ -671,11 +683,12 @@ bool DnsHandler::SendToDefaultServer() {
         return false;
     }
     DnsProto *dns_proto = agent()->GetDnsProto();
-    uint16_t xid = dns_proto->GetTransId();
+    uint16_t sock_idx = 0;
+    uint16_t xid = dns_proto->GetTransId(sock_idx);
     DnsResolverInfo *resolver;
     while (curr_index() <= last_index()) {
        resolver = def_dns_resolvers_[curr_index()];
-       if (!SendDnsQuery(resolver, xid)) {
+       if (!SendDnsQuery(resolver, xid, sock_idx)) {
            IncrCurrIndex();
        } else {
            /* Query sent succesfully */
@@ -689,12 +702,15 @@ bool DnsHandler::HandleRetryExpiry() {
     DnsProto::DnsIpc *ipc = static_cast<DnsProto::DnsIpc *>(pkt_info_->ipc);
     DnsProto *dns_proto = agent()->GetDnsProto();
     uint16_t xid = ipc->xid;
-    DnsHandler *handler = dns_proto->GetDnsQueryHandler(xid);
+    uint16_t sock_idx = ipc->socket_index;
+    DnsProto::DnsResolverKey old_key =
+        DnsProto::MakeResolverKey(sock_idx, xid);
+    DnsHandler *handler = dns_proto->GetDnsQueryHandler(old_key);
     if (handler) {
         DnsResolverInfo *resolver;
         if (handler->DefaultMethodInUse()) {
             resolver = handler->def_dns_resolvers_[handler->curr_index()];
-            if (!handler->SendDnsQuery(resolver, xid)) {
+            if (!handler->SendDnsQuery(resolver, xid, sock_idx)) {
                 // Try sending query to next available server
                 handler->IncrCurrIndex();
                 if (!handler->SendToDefaultServer()) {
@@ -703,9 +719,13 @@ bool DnsHandler::HandleRetryExpiry() {
                 }
             }
         } else {
-            uint16_t idx = dns_proto->GetDnsQueryServerIndex(ipc->xid);
+            int16_t idx = dns_proto->GetDnsQueryServerIndex(old_key);
+            if (idx < 0) {
+                delete ipc;
+                return true;
+            }
             resolver = handler->dns_resolvers_[idx];
-            if (!handler->SendDnsQuery(resolver, xid)) {
+            if (!handler->SendDnsQuery(resolver, xid, sock_idx)) {
                 if (!dns_proto->IsDnsHandlerInUse(handler)) {
                     dns_proto->DelVmRequest(handler->rkey_);
                     delete handler;
@@ -1111,9 +1131,9 @@ void DnsHandler::UpdateStats() {
     }
 }
 
-bool DnsHandler::TimerExpiry(uint16_t xid) {
+bool DnsHandler::TimerExpiry(uint16_t xid, uint16_t socket_index) {
     agent()->GetDnsProto()->SendDnsIpc(DnsProto::DNS_TIMER_EXPIRED, xid,
-                                       NULL, NULL);
+                                       NULL, NULL, socket_index);
     return false;
 }
 

@@ -169,7 +169,7 @@ TEST_F(AgentParamTest, Agent_Conf_file_2) {
     EXPECT_EQ(param.dhcp_relay_mode(), false);
     EXPECT_EQ(param.subnet_hosts_resolvable(), false);
     EXPECT_EQ(param.metadata_proxy_port(), 8097);
-    EXPECT_EQ(param.dns_client_port(), 8098);
+    EXPECT_EQ(param.dns_client_port(), 0);
     EXPECT_EQ(param.mirror_client_port(), 8097);
     // Default value for pkt0_tx_buffer_count
     EXPECT_EQ(param.pkt0_tx_buffer_count(), 1000);

@@ -23,6 +23,12 @@ public:
     static const uint32_t kDnsDefaultSlistInterval =
         10 * 60 * 1000;   //10 minutes
 
+    typedef uint32_t DnsResolverKey;
+
+    static inline DnsResolverKey MakeResolverKey(uint16_t socket_index, uint16_t xid) {
+        return (static_cast<uint32_t>(socket_index) << 16) | xid;
+    }
+
     enum InterTaskMessage {
         DNS_NONE,
         DNS_DEFAULT_RESPONSE,
@@ -36,8 +42,9 @@ public:
 
     struct DnsIpc : InterTaskMsg {
         DnsIpc(uint8_t *msg, std::size_t len, uint16_t id,
-               DnsHandler *h, InterTaskMessage cmd)
-            : InterTaskMsg(cmd), resp(msg), length(len), xid(id), handler(h) {}
+               DnsHandler *h, InterTaskMessage cmd, uint16_t sock_idx = 0)
+            : InterTaskMsg(cmd), resp(msg), length(len), xid(id),
+              socket_index(sock_idx), handler(h) {}
 
         virtual ~DnsIpc() {
             if (resp)
@@ -49,6 +56,7 @@ public:
         uint8_t *resp;
         std::size_t length;
         uint16_t xid;
+        uint16_t socket_index;
         DnsHandler *handler;
     };
 
@@ -145,9 +153,9 @@ public:
     typedef std::pair<uint32_t, std::string> IpVdnsPair;
     typedef std::map<const VmInterface *, IpVdnsMap> VmDataMap;
     typedef std::pair<const VmInterface *, IpVdnsMap> VmDataPair;
-    // Map of transaction id and BindServer Index
-    typedef std::map<uint32_t, int16_t> DnsBindQueryIndexMap;
-    typedef std::pair<uint32_t, int16_t> DnsBindQueryIndexPair;
+    // Map of composite (socket_index, xid) and BindServer Index
+    typedef std::map<DnsResolverKey, int16_t> DnsBindQueryIndexMap;
+    typedef std::pair<DnsResolverKey, int16_t> DnsBindQueryIndexPair;
     typedef std::vector<IpAddress> DefaultServerList;
 
     void ConfigInit();
@@ -168,10 +176,11 @@ public:
     void IpamNotify(IFMapNode *node);
     void VdnsNotify(IFMapNode *node);
     uint16_t GetTransId();
+    uint16_t GetTransId(uint16_t &socket_index);
 
-    void SendDnsIpc(uint8_t *pkt, std::size_t length);
+    void SendDnsIpc(uint8_t *pkt, std::size_t length, uint16_t socket_index = 0);
     void SendDnsIpc(InterTaskMessage cmd, uint16_t xid,
-                    uint8_t *msg, DnsHandler *handler);
+                    uint8_t *msg, DnsHandler *handler, uint16_t socket_index = 0);
     void SendDnsUpdateIpc(DnsUpdateData *data, DnsAgentXmpp::XmppType type,
                           const VmInterface *vm, bool floating);
     void SendDnsUpdateIpc(const VmInterface *vm, const std::string &new_vdns,
@@ -190,19 +199,19 @@ public:
         return NULL;
     }
 
-    void AddDnsQuery(uint16_t xid, DnsHandler *handler);
-    void DelDnsQuery(uint16_t xid);
+    void AddDnsQuery(DnsResolverKey key, DnsHandler *handler);
+    void DelDnsQuery(DnsResolverKey key);
     void DelDnsQueryHandler(DnsHandler *handler);
-    bool IsDnsQueryInProgress(uint16_t xid);
+    bool IsDnsQueryInProgress(DnsResolverKey key);
     bool IsDnsHandlerInUse(DnsHandler *handler);
-    DnsHandler *GetDnsQueryHandler(uint16_t xid);
+    DnsHandler *GetDnsQueryHandler(DnsResolverKey key);
     bool BuildDefaultServerList();
     DefaultServerList BuildDefaultServerListImpl();
     DefaultServerList GetDefaultServerList();
 
-    void AddDnsQueryIndex(uint16_t xid, int16_t srv_idx);
-    void DelDnsQueryIndex(uint16_t xid);
-    int16_t GetDnsQueryServerIndex(uint16_t xid);
+    void AddDnsQueryIndex(DnsResolverKey key, int16_t srv_idx);
+    void DelDnsQueryIndex(DnsResolverKey key);
+    int16_t GetDnsQueryServerIndex(DnsResolverKey key);
 
     void AddVmRequest(DnsHandler::QueryKey *key);
     void DelVmRequest(DnsHandler::QueryKey *key);
@@ -254,6 +263,7 @@ private:
                     const IpAddress &ip, std::string &fip_name) const;
 
     uint16_t xid_;
+    uint16_t rr_socket_idx_;
     DnsUpdateSet update_set_;
     DnsBindQueryMap dns_query_map_;
     DnsVmRequestSet curr_vm_requests_;

@@ -44,6 +44,7 @@ short ifindex = 1;
 
 #define MAX_ITEMS 5
 uint16_t g_xid;
+uint16_t g_sock_idx = 0;
 dns_flags default_flags;
 DnsItem a_items[MAX_ITEMS];
 DnsItem ptr_items[MAX_ITEMS];
@@ -296,7 +297,7 @@ public:
                                  DNS_OPCODE_QUERY, 0, 0, 0, 0);
         if (flag) {
             dns->flags.ret = DNS_ERR_NO_SUCH_NAME;
-            Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, sizeof(dnshdr));
+            Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, sizeof(dnshdr), g_sock_idx);
             return;
         }
         dns->ques_rrcount = htons(numQues);
@@ -318,7 +319,7 @@ public:
         for (int i = 0; i < numAdd; i++)
             ptr = BindUtil::AddAnswerSection(ptr, add[i], len);
 
-        Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, len);
+        Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, len, g_sock_idx);
     }
 
     void SendDnsParseRespError(int numQues, DnsItem *items, int numAuth, DnsItem *auth,
@@ -349,7 +350,7 @@ public:
         for (int i = 0; i < numAdd; i++)
             ptr = BindUtil::AddAnswerSection(ptr, add[i], len);
 
-        Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, len);
+        Agent::GetInstance()->GetDnsProto()->SendDnsIpc(buf, len, g_sock_idx);
     }
 
 private:
@@ -424,8 +425,24 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 1, a_items);
 
     //both good DNS query responses
-    while (!Agent::GetInstance()->GetDnsProto()->IsDnsQueryInProgress(g_xid))
-        g_xid++;
+    uint16_t pool_size = BindResolver::Resolver()->GetSocketPoolSize();
+    // search for active (socket_index, xid) pair
+    for (uint16_t s = 0; s < pool_size; ++s) {
+        bool found = false;
+        for (uint32_t x = 1; x <= 0xFFFF; ++x) {
+            if (Agent::GetInstance()->GetDnsProto()->IsDnsQueryInProgress(
+                    DnsProto::MakeResolverKey(s, x))) {
+                g_sock_idx = s;
+                g_xid = x;
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+    }
+    // Every subsequent query step increments g_xid should be made together
+    // with g_sock_idx = (g_sock_idx + 1) % pool_size)
+    // See DnsProto::GetTransId()
     usleep(1000);
     client->WaitForIdle();
     SendDnsResp(1, a_items, 1, auth_items, 1, add_items);
@@ -433,6 +450,7 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     CHECK_CONDITION(stats.resolved < 1);
     CHECK_STATS(stats, 3, 1, 2, 0, 0, 0);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsResp(1, a_items, 1, auth_items, 1, add_items);
     usleep(1000);
     CHECK_CONDITION(stats.resolved < 1);
@@ -441,10 +459,12 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     //both good DNS query responses
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 5, a_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     SendDnsResp(5, a_items, 5, auth_items, 5, add_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsResp(5, a_items, 5, auth_items, 5, add_items);
     usleep(1000);
     CHECK_CONDITION(stats.resolved < 2);
@@ -454,12 +474,14 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     //DNS client gets the second valid resolved response
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 5, ptr_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     SendDnsResp(5, ptr_items, 5, auth_items, 5, add_items, true);
     usleep(1000);
     CHECK_STATS(stats, 4, 2, 2, 0, 0, 0);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsResp(5, ptr_items, 5, auth_items, 5, add_items);
     usleep(1000);
     CHECK_CONDITION(stats.resolved < 3);
@@ -469,12 +491,14 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     //DNS client gets the first valid resolved response
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 5, ptr_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     SendDnsResp(5, ptr_items, 5, auth_items, 5, add_items);
     CHECK_CONDITION(stats.resolved < 4);
     CHECK_STATS(stats, 6, 4, 2, 0, 0, 0);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsResp(5, ptr_items, 5, auth_items, 0, add_items, true);
     CHECK_STATS(stats, 6, 4, 2, 0, 0, 0);
 
@@ -482,10 +506,12 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     //DNS client gets no-domain-name second response
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 3, a_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     SendDnsResp(5, cname_items, 0, NULL, 0, NULL, true);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsResp(5, cname_items, 0, NULL, 0, NULL, true);
     CHECK_CONDITION(stats.fail < 1);
     // check fail stats incremented
@@ -495,10 +521,12 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     //DNS client receives no response.
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 3, ptr_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     SendDnsParseRespError(3, ptr_items, 3, auth_items, 3, add_items);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     SendDnsParseRespError(3, ptr_items, 3, auth_items, 3, add_items);
     CHECK_CONDITION(stats.resolved < 4);
     CHECK_STATS(stats, 8, 4, 2, 0, 1, 0);
@@ -509,6 +537,7 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     flags.cd = 1;
     SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 1, a_items, flags);
     g_xid++;
+    g_sock_idx = (g_sock_idx + 1) % pool_size;
     usleep(1000);
     client->WaitForIdle();
     CHECK_CONDITION(stats.unsupported < 1);
@@ -527,6 +556,118 @@ TEST_F(DnsTest, VirtualDnsReqTest) {
     client->WaitForIdle();
     DelVDNS("vdns1");
     client->WaitForIdle();
+}
+
+// Next test is to verify:
+// 1. Pool Clamping (client_port != 0): Even when kDefaultSocketPoolSize (64) is passed, a non-zero client_port clamps GetSocketPoolSize() to 1.
+// 2. XID Allocation (GetTransId): Repeated calls to GetTransId(sock_idx) always return sock_idx == 0.
+// 3. End-to-End Query Resolution: Sending a VM DNS request and injecting a reply on socket_index = 0 resolves cleanly and restores the 64-socket pool afterward.
+TEST_F(DnsTest, SingleSocketModeTest) {
+    struct PortInfo input[] = {
+        {"vnet1", 1, "1.1.1.1", "00:00:00:01:01:01", 1, 1},
+    };
+    IpamInfo ipam_info[] = {
+        {"1.2.3.128", 27, "1.2.3.129", true},
+        {"7.8.9.0", 24, "7.8.9.12", true},
+        {"1.1.1.0", 24, "1.1.1.200", true},
+    };
+
+    char vdns_attr[] =
+        "<virtual-DNS-data>\
+            <domain-name>test.contrail.juniper.net</domain-name>\
+            <dynamic-records-from-client>true</dynamic-records-from-client>\
+            <record-order>fixed</record-order>\
+            <default-ttl-seconds>120</default-ttl-seconds>\
+        </virtual-DNS-data>\n";
+    char ipam_attr[] = "<network-ipam-mgmt>\n <ipam-dns-method>virtual-dns-server</ipam-dns-method>\n <ipam-dns-server><virtual-dns-server-name>vdns1</virtual-dns-server-name></ipam-dns-server>\n </network-ipam-mgmt>\n";
+
+    DnsProto *dns_proto = Agent::GetInstance()->GetDnsProto();
+    std::vector<BindResolver::DnsServer> dns_servers;
+    for (int i = 0; i < BindResolver::max_dns_servers; i++) {
+        if (!Agent::GetInstance()->dns_server(i).empty()) {
+            dns_servers.push_back(BindResolver::DnsServer(
+                Agent::GetInstance()->dns_server(i),
+                Agent::GetInstance()->dns_server_port(i)));
+        }
+    }
+
+    // Re-initialize BindResolver with an explicit non-zero client port (0 = ephemeral port
+    // fallback if taken, or pass a specific free port; non-zero forces pool_size = 1)
+    BindResolver::Shutdown();
+    BindResolver::Init(*Agent::GetInstance()->event_manager()->io_service(),
+                       dns_servers, 15353,
+                       boost::bind(&DnsProto::SendDnsIpc, dns_proto, _1, _2, _3),
+                       0, BindResolver::kDefaultSocketPoolSize);
+    ASSERT_TRUE(BindResolver::Resolver() != NULL);
+    EXPECT_EQ(1, BindResolver::Resolver()->GetSocketPoolSize());
+
+    // Verify GetTransId always pins socket_index to 0 in single-socket mode
+    for (int i = 0; i < 5; ++i) {
+        uint16_t sock_idx = 99;
+        dns_proto->GetTransId(sock_idx);
+        EXPECT_EQ(0, sock_idx);
+    }
+
+    CreateVmportEnv(input, 1, 0);
+    client->WaitForIdle();
+    client->Reset();
+    IntfCfgAdd(input, 0);
+    WaitForItfUpdate(1);
+
+    AddIPAM("vn1", ipam_info, 3, ipam_attr, "vdns1");
+    client->WaitForIdle();
+    AddVDNS("vdns1", vdns_attr);
+    client->WaitForIdle();
+
+    DnsProto::DnsStats stats;
+    int count = 0;
+    dns_proto->set_timeout(2000);
+    dns_proto->set_max_retries(2);
+    dns_proto->ClearStats();
+
+    SendDnsReq(DNS_OPCODE_QUERY, GetItfId(0), 1, a_items);
+    usleep(1000);
+    client->WaitForIdle();
+
+    // Locate the in-flight query and verify it is registered on socket_index == 0
+    g_sock_idx = 0;
+    bool found = false;
+    for (uint32_t x = 1; x <= 0xFFFF; ++x) {
+        if (dns_proto->IsDnsQueryInProgress(DnsProto::MakeResolverKey(0, x))) {
+            g_xid = x;
+            found = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found);
+
+    SendDnsResp(1, a_items, 1, auth_items, 1, add_items);
+    usleep(1000);
+    CHECK_CONDITION(stats.resolved < 1);
+    CHECK_STATS(stats, 1, 1, 0, 0, 0, 0);
+
+    // Cleanup VM/IPAM/vDNS state
+    client->Reset();
+    DeleteVmportEnv(input, 1, 1, 0);
+    client->WaitForIdle();
+    IntfCfgDel(input, 0);
+    WaitForItfUpdate(0);
+    dns_proto->ClearStats();
+
+    client->Reset();
+    DelIPAM("vn1", "vdns1");
+    client->WaitForIdle();
+    DelVDNS("vdns1");
+    client->WaitForIdle();
+
+    // Restore default multi-socket pool (client_port = 0) for any subsequent tests
+    BindResolver::Shutdown();
+    BindResolver::Init(*Agent::GetInstance()->event_manager()->io_service(),
+                       dns_servers, 0,
+                       boost::bind(&DnsProto::SendDnsIpc, dns_proto, _1, _2, _3),
+                       0, BindResolver::kDefaultSocketPoolSize);
+    EXPECT_EQ(BindResolver::kDefaultSocketPoolSize,
+              BindResolver::Resolver()->GetSocketPoolSize());
 }
 
 

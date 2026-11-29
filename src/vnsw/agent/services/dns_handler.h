@@ -50,7 +50,7 @@ public:
                boost::asio::io_context &io);
     virtual ~DnsHandler();
     bool Run();
-    bool TimerExpiry(uint16_t xid);
+    bool TimerExpiry(uint16_t xid, uint16_t socket_index);
     void DefaultDnsResolveHandler(const boost::system::error_code &error,
                                   boost_udp::resolver::iterator it,
                                   DnsItems::iterator item);
@@ -109,6 +109,8 @@ private:
     QueryKey *rkey_;
     struct DnsResolverInfo {
         boost::asio::ip::udp::endpoint ep_;
+        uint16_t xid_;
+        uint16_t socket_index_;
         uint32_t retries_;
         Timer *timer_;
     };
@@ -128,7 +130,7 @@ private:
     std::mutex mutex_;
     bool default_method_;
     uint8_t curr_index_;
-    bool SendDnsQuery(DnsResolverInfo *resolver, uint16_t xid);
+    bool SendDnsQuery(DnsResolverInfo *resolver, uint16_t xid, uint16_t socket_index);
 
     DISALLOW_COPY_AND_ASSIGN(DnsHandler);
 };

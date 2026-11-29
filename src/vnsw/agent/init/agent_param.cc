@@ -1855,7 +1855,7 @@ AgentParam::AgentParam(bool enable_flow_options,
         ("DNS.dns_max_retries", opt::value<uint32_t>()->default_value(2),
          "Dns Max Retries")
         ("DNS.dns_client_port",
-         opt::value<uint16_t>()->default_value(ContrailPorts::VrouterAgentDnsClientUdpPort()),
+         opt::value<uint16_t>()->default_value(0),
          "Dns client port")
         ("DEFAULT.xmpp_server_cert",
           opt::value<string>()->default_value(

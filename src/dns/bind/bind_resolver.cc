@@ -11,12 +11,16 @@
 using namespace boost::placeholders;
 
 BindResolver *BindResolver::resolver_;
+// Next will prevent ODR-uses the variable in debug (-O0) builds (e.g unit-tests)
+// TODO: replace with "static constexpr int" when C++17 std adopded
+const int BindResolver::max_pkt_size;
 
 void BindResolver::Init(boost::asio::io_context &io,
                         const std::vector<DnsServer> &dns_servers,
-                        uint16_t client_port, Callback cb, uint8_t dscp) {
+                        uint16_t client_port, Callback cb,
+                        uint8_t dscp, uint16_t pool_size) {
     assert(resolver_ == NULL);
-    resolver_ = new BindResolver(io, dns_servers, client_port, cb, dscp);
+    resolver_ = new BindResolver(io, dns_servers, client_port, cb, dscp, pool_size);
 }
 
 void BindResolver::Shutdown() {
@@ -29,8 +33,8 @@ void BindResolver::Shutdown() {
 BindResolver::BindResolver(boost::asio::io_context &io,
                            const std::vector<DnsServer> &dns_servers,
                            uint16_t client_port, Callback cb,
-                           uint8_t dscp)
-               : pkt_buf_(NULL), cb_(cb), sock_(io), dscp_value_(dscp) {
+                           uint8_t dscp, uint16_t requested_pool_size)
+               : cb_(cb), dscp_value_(dscp) {
 
     boost::system::error_code ec;
     uint8_t size = (dns_servers.size() > max_dns_servers) ?
@@ -45,21 +49,40 @@ BindResolver::BindResolver(boost::asio::io_context &io,
         dns_ep_[i] = ep;
     }
 
-    boost::asio::ip::udp::endpoint local_ep(boost::asio::ip::address::
-                                            from_string("0.0.0.0", ec),
-                                            client_port);
-    sock_.open(boost::asio::ip::udp::v4(), ec);
-    assert(ec.value() == 0);
-    sock_.bind(local_ep, ec);
-    if (ec.value() != 0) {
-        local_ep.port(0);
-        sock_.bind(local_ep, ec);
+    uint16_t pool_size = (client_port == 0 && requested_pool_size > 1)
+                             ? requested_pool_size : 1;
+
+    sockets_.reserve(pool_size);
+
+    for (uint16_t i = 0; i < pool_size; ++i) {
+        boost::asio::ip::udp::endpoint local_ep(
+            boost::asio::ip::address::from_string("0.0.0.0", ec), client_port);
+        auto ctx = std::make_shared<SocketContext>(io, i, max_pkt_size);
+        ctx->sock.open(boost::asio::ip::udp::v4(), ec);
         assert(ec.value() == 0);
+
+        ctx->sock.bind(local_ep, ec);
+        if (ec.value() != 0) {
+            if (i == 0) {
+                local_ep.port(0);
+                ctx->sock.bind(local_ep, ec);
+                assert(ec.value() == 0);
+            } else {
+                DNS_BIND_TRACE(DnsBindError, "Pool socket bind failed at index "
+                               << i << ": " << ec.message());
+                break;
+            }
+        }
+        uint16_t actual_idx = sockets_.size();
+        ctx->index = actual_idx;
+        sockets_.push_back(ctx);
     }
     if (dscp_value_) {
         SetDscpSocketOption();
     }
-    AsyncRead();
+    for (uint16_t i = 0; i < sockets_.size(); ++i) {
+        AsyncRead(i);
+    }
 }
 
 void BindResolver::SetDscpSocketOption() {
@@ -68,11 +91,16 @@ void BindResolver::SetDscpSocketOption() {
      * value in upper 6 bits of a byte. Hence left shift the value by 2 digits
      * before passing it to setsockopt */
     uint8_t value = dscp_value_ << 2;
-    int retval = setsockopt(sock_.native_handle(), IPPROTO_IP, IP_TOS,
-                            reinterpret_cast<const char *>(&value), sizeof(value));
-    if (retval < 0) {
-        DNS_BIND_TRACE(DnsBindError, "Setting DSCP bits on socket failed for "
-                       << dscp_value_ << " with errno " << strerror(errno));
+    for (size_t i = 0; i < sockets_.size(); ++i) {
+        int retval = setsockopt(sockets_[i]->sock.native_handle(),
+                                IPPROTO_IP, IP_TOS,
+                                reinterpret_cast<const char *>(&value),
+                                sizeof(value));
+        if (retval < 0) {
+            DNS_BIND_TRACE(DnsBindError, "Setting DSCP bits on socket " << i
+                           << " failed for " << dscp_value_ << " with errno "
+                           << strerror(errno));
+        }
     }
 }
 
@@ -82,9 +110,11 @@ void BindResolver::SetDscpValue(uint8_t val) {
 }
 
 uint8_t BindResolver::GetDscpValue() {
+    if (sockets_.empty())
+        return 0;
     uint8_t dscp = 0;
     unsigned int optlen = sizeof(dscp);
-    int retval = getsockopt(sock_.native_handle(), IPPROTO_IP, IP_TOS,
+    int retval = getsockopt(sockets_[0]->sock.native_handle(), IPPROTO_IP, IP_TOS,
                             reinterpret_cast<char *>(&dscp),
                             reinterpret_cast<socklen_t *>(&optlen));
     if (retval < 0) {
@@ -96,14 +126,16 @@ uint8_t BindResolver::GetDscpValue() {
 
 BindResolver::~BindResolver() {
     boost::system::error_code ec;
-    sock_.cancel(ec);
-    sock_.close(ec);
+    for (size_t i = 0; i < sockets_.size(); ++i) {
+        sockets_[i]->sock.cancel(ec);
+        sockets_[i]->sock.close(ec);
+    }
+    sockets_.clear();
     for (unsigned int i = 0; i < dns_ep_.size(); ++i) {
         delete dns_ep_[i];
         dns_ep_[i] = NULL;
     }
     resolver_ = NULL;
-    if (pkt_buf_) delete [] pkt_buf_;
 }
 
 void BindResolver::SetupResolver(const DnsServer &server, uint8_t idx) {
@@ -127,9 +159,11 @@ void BindResolver::SetupResolver(const DnsServer &server, uint8_t idx) {
 }
 
 bool BindResolver::DnsSend(uint8_t *pkt, unsigned int dns_srv_index,
-                           std::size_t len) {
-    if (dns_srv_index < dns_ep_.size() && dns_ep_[dns_srv_index] && len > 0) {
-        sock_.async_send_to(
+                           std::size_t len, uint16_t socket_index) {
+    if (!sockets_.empty() && dns_srv_index < dns_ep_.size() &&
+        dns_ep_[dns_srv_index] && len > 0) {
+        uint16_t idx = socket_index % sockets_.size();
+        sockets_[idx]->sock.async_send_to(
               boost::asio::buffer(pkt, len), *dns_ep_[dns_srv_index],
               boost::bind(&BindResolver::DnsSendHandler, this,
                           boost::asio::placeholders::error,
@@ -144,9 +178,10 @@ bool BindResolver::DnsSend(uint8_t *pkt, unsigned int dns_srv_index,
 }
 
 bool BindResolver::DnsSend(uint8_t *pkt, boost::asio::ip::udp::endpoint ep,
-                           std::size_t len) {
-    if (len > 0) {
-        sock_.async_send_to(
+                           std::size_t len, uint16_t socket_index) {
+    if (!sockets_.empty() && len > 0) {
+        uint16_t idx = socket_index % sockets_.size();
+        sockets_[idx]->sock.async_send_to(
             boost::asio::buffer(pkt, len),ep,
             boost::bind(&BindResolver::DnsSendHandler, this,
                         boost::asio::placeholders::error,
@@ -168,31 +203,30 @@ void BindResolver::DnsSendHandler(const boost::system::error_code &error,
     delete [] pkt;
 }
 
-void BindResolver::AsyncRead() {
-    pkt_buf_ = new uint8_t[max_pkt_size];
-    sock_.async_receive(boost::asio::buffer(pkt_buf_, max_pkt_size),
-                        boost::bind(&BindResolver::DnsRcvHandler, this,
-                                    boost::asio::placeholders::error,
-                                    boost::asio::placeholders::bytes_transferred));
+void BindResolver::AsyncRead(uint16_t socket_index) {
+    auto &ctx = sockets_[socket_index];
+    ctx->sock.async_receive(
+        boost::asio::buffer(ctx->rx_buf, max_pkt_size),
+        boost::bind(&BindResolver::DnsRcvHandler, this,
+                    boost::asio::placeholders::error,
+                    boost::asio::placeholders::bytes_transferred,
+                    socket_index));
 }
 
 void BindResolver::DnsRcvHandler(const boost::system::error_code &error,
-                                 std::size_t length) {
-    bool del = false;
+                                 std::size_t length, uint16_t socket_index) {
     if (!error) {
-        if (cb_)
-            cb_(pkt_buf_, length);
-        else
-            del = true;
+        if (cb_) {
+            uint8_t *pkt = new uint8_t[length];
+            memcpy(pkt, sockets_[socket_index]->rx_buf, length);
+            cb_(pkt, length, socket_index);
+        }
     } else {
         DNS_BIND_TRACE(DnsBindError, "Error receiving DNS response : " <<
                        boost::system::system_error(error).what() << ";");
         if (error.value() == boost::asio::error::operation_aborted) {
             return;
         }
-        del = true;
     }
-    if (del) delete [] pkt_buf_;
-    pkt_buf_ = NULL;
-    AsyncRead();
+    AsyncRead(socket_index);
 }

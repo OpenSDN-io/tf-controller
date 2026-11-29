@@ -4,6 +4,8 @@
  */
 
 #include <fstream>
+#include <set>
+#include <algorithm>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/bind/bind.hpp>
 
@@ -21,6 +23,7 @@
 #include "schema/vnc_cfg_types.h"
 #include "cmn/dns.h"
 #include "bind/bind_util.h"
+#include "bind/bind_resolver.h"
 #include "cfg/dns_config.h"
 #include "cfg/dns_config.h"
 #include "cfg/dns_config_parser.h"
@@ -172,6 +175,59 @@ static bool FilesEqual(const char *file1, const char *file2) {
     delete[] buf2;
     return ret;
 }
+
+class MockDnsEchoServer {
+public:
+    MockDnsEchoServer(boost::asio::io_context &io)
+        : sock_(io), rx_count_(0), last_rx_len_(0) {
+        boost::system::error_code ec;
+        sock_.open(boost::asio::ip::udp::v4(), ec);
+        assert(ec.value() == 0);
+        sock_.bind(boost::asio::ip::udp::endpoint(
+            boost::asio::ip::address::from_string("127.0.0.1", ec), 0), ec);
+        assert(ec.value() == 0);
+        port_ = sock_.local_endpoint(ec).port();
+        StartReceive();
+    }
+
+    ~MockDnsEchoServer() {
+        boost::system::error_code ec;
+        sock_.cancel(ec);
+        sock_.close(ec);
+    }
+
+    uint16_t port() const { return port_; }
+    size_t rx_count() const { return rx_count_; }
+    const std::set<uint16_t> &observed_client_ports() const {
+        return client_ports_;
+    }
+
+private:
+    void StartReceive() {
+        sock_.async_receive_from(
+            boost::asio::buffer(buf_, sizeof(buf_)), remote_ep_,
+            [this](const boost::system::error_code &ec, std::size_t bytes) {
+                if (!ec && bytes > 0) {
+                    rx_count_++;
+                    last_rx_len_ = bytes;
+                    client_ports_.insert(remote_ep_.port());
+                    // Echo the DNS payload directly back to the sender's UDP port
+                    sock_.send_to(boost::asio::buffer(buf_, bytes), remote_ep_);
+                }
+                if (ec != boost::asio::error::operation_aborted) {
+                    StartReceive();
+                }
+            });
+    }
+
+    boost::asio::ip::udp::socket sock_;
+    boost::asio::ip::udp::endpoint remote_ep_;
+    uint16_t port_;
+    uint8_t buf_[1024];
+    size_t rx_count_;
+    std::size_t last_rx_len_;
+    std::set<uint16_t> client_ports_;
+};
 
 class DnsBindTest : public ::testing::Test {
 protected:
@@ -1598,6 +1654,80 @@ TEST_F(DnsBindRollingTest, ShutsDownWhileNamedIsBeingTold) {
 
     cfg->set_apply_slow();
     cfg->lock()->Grant();
+}
+
+// Next Test Validates:
+// - Real Kernel Socket Binding: Opens actual UDP sockets on 127.0.0.1 and verifies the kernel assigns distinct ephemeral UDP source ports (observed_client_ports().size() == 9) when client_port == 0.
+// - Exact socket_index Demultiplexing: Confirms every echoed UDP packet triggers DnsRcvHandler on the exact socket_index that transmitted it.
+// - Memory Cleanup: Frees received buffers via delete [] pkt inside rx_cb, verifying zero leaks under Valgrind/ASan.
+TEST_F(DnsBindTest, BindResolverSocketPoolTest) {
+    boost::asio::io_context io;
+    MockDnsEchoServer server(io);
+
+    std::vector<BindResolver::DnsServer> servers;
+    servers.push_back(BindResolver::DnsServer("127.0.0.1", server.port()));
+
+    std::vector<uint16_t> received_indices;
+    auto rx_cb = [&received_indices](uint8_t *pkt, std::size_t len, uint16_t sock_idx) {
+        received_indices.push_back(sock_idx);
+        delete [] pkt;
+    };
+
+    // DnsManager constructor in DnsBindTest::SetUp already initialized BindResolver
+    BindResolver::Shutdown();
+
+    // 1. Single-socket clamping check: non-zero client_port forces pool_size = 1
+    BindResolver::Init(io, servers, 15354, rx_cb, 0, 8);
+    ASSERT_TRUE(BindResolver::Resolver() != NULL);
+    EXPECT_EQ(1, BindResolver::Resolver()->GetSocketPoolSize());
+
+    uint8_t *pkt1 = new uint8_t[32];
+    memset(pkt1, 0xAB, 32);
+    // Passing socket_index = 5 must wrap modulo 1 -> index 0
+    EXPECT_TRUE(BindResolver::Resolver()->DnsSend(pkt1, 0, 32, 5));
+
+    for (int i = 0; i < 50 && received_indices.empty(); ++i) {
+        io.poll();
+        usleep(1000);
+    }
+    EXPECT_EQ(1U, received_indices.size());
+    EXPECT_EQ(0U, received_indices[0]);
+    EXPECT_EQ(1U, server.observed_client_ports().size());
+    BindResolver::Shutdown();
+
+    // 2. Multi-socket pool check: client_port = 0 opens 8 distinct ephemeral sockets
+    received_indices.clear();
+    const uint16_t kTestPoolSize = 8;
+    BindResolver::Init(io, servers, 0, rx_cb, 0, kTestPoolSize);
+    ASSERT_TRUE(BindResolver::Resolver() != NULL);
+    EXPECT_EQ(kTestPoolSize, BindResolver::Resolver()->GetSocketPoolSize());
+
+    for (uint16_t idx = 0; idx < kTestPoolSize; ++idx) {
+        uint8_t *pkt = new uint8_t[32];
+        memset(pkt, static_cast<uint8_t>(idx + 1), 32);
+        EXPECT_TRUE(BindResolver::Resolver()->DnsSend(pkt, 0, 32, idx));
+    }
+
+    for (int i = 0; i < 100 && received_indices.size() < kTestPoolSize; ++i) {
+        io.poll();
+        usleep(1000);
+    }
+
+    EXPECT_EQ(kTestPoolSize, received_indices.size());
+    // Verify all 8 sockets used distinct kernel-assigned UDP source ports
+    // (1 port from single-socket test + 8 ports from pool = 9 total observed ports)
+    EXPECT_EQ(1U + kTestPoolSize, server.observed_client_ports().size());
+    for (uint16_t idx = 0; idx < kTestPoolSize; ++idx) {
+        EXPECT_NE(received_indices.end(),
+                  std::find(received_indices.begin(), received_indices.end(), idx));
+    }
+
+    BindResolver::Shutdown();
+    // Restore default BindResolver instance expected by DnsManager::Shutdown()
+    BindResolver::Init(*Dns::GetEventManager()->io_service(), servers,
+                       ContrailPorts::ContrailDnsClientUdpPort(),
+                       boost::bind(&DnsManager::HandleUpdateResponse,
+                                   &dns_manager_, _1, _2), 0, 1);
 }
 
 }  // namespace

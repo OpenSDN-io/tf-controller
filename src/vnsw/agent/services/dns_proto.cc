@@ -60,14 +60,18 @@ void DnsProto::ConfigInit() {
     if (qos && qos->control_dscp() != GlobalQosConfig::kInvalidDscp) {
         dscp = qos->dns_dscp();
     }
+    uint16_t client_port = agent()->params()->dns_client_port();
+    uint16_t pool_size =
+        (client_port == 0) ? BindResolver::kDefaultSocketPoolSize : 1;
     BindResolver::Init(*agent()->event_manager()->io_service(), dns_servers,
-                       agent()->params()->dns_client_port(),
-                       boost::bind(&DnsProto::SendDnsIpc, this, _1, _2), dscp);
+                       client_port,
+                       boost::bind(&DnsProto::SendDnsIpc, this, _1, _2, _3),
+                       dscp, pool_size);
 }
 
 DnsProto::DnsProto(Agent *agent, boost::asio::io_context &io) :
     Proto(agent, "Agent::Services", PktHandler::DNS, io),
-    xid_(0), timeout_(agent->params()->dns_timeout()),
+    xid_(0), rr_socket_idx_(0), timeout_(agent->params()->dns_timeout()),
     max_retries_(agent->params()->dns_max_retries()) {
     // limit the number of entries in the workqueue
     work_queue_.SetSize(agent->params()->services_queue_limit());
@@ -658,14 +662,23 @@ uint16_t DnsProto::GetTransId() {
     return (++xid_ == 0 ? ++xid_ : xid_);
 }
 
-void DnsProto::SendDnsIpc(uint8_t *pkt, std::size_t length) {
-    DnsIpc *ipc = new DnsIpc(pkt, length, 0, NULL, DnsProto::DNS_BIND_RESPONSE);
+uint16_t DnsProto::GetTransId(uint16_t &socket_index) {
+    uint16_t pool_size = BindResolver::Resolver()
+                             ? BindResolver::Resolver()->GetSocketPoolSize()
+                             : 1;
+    socket_index = (pool_size > 1) ? (rr_socket_idx_++ % pool_size) : 0;
+    return (++xid_ == 0 ? ++xid_ : xid_);
+}
+
+void DnsProto::SendDnsIpc(uint8_t *pkt, std::size_t length, uint16_t socket_index) {
+    DnsIpc *ipc = new DnsIpc(pkt, length, 0, NULL,
+                             DnsProto::DNS_BIND_RESPONSE, socket_index);
     agent_->pkt()->pkt_handler()->SendMessage(PktHandler::DNS, ipc);
 }
 
 void DnsProto::SendDnsIpc(InterTaskMessage cmd, uint16_t xid, uint8_t *msg,
-                          DnsHandler *handler) {
-    DnsIpc *ipc = new DnsIpc(msg, 0, xid, handler, cmd);
+                          DnsHandler *handler, uint16_t socket_index) {
+    DnsIpc *ipc = new DnsIpc(msg, 0, xid, handler, cmd, socket_index);
     agent_->pkt()->pkt_handler()->SendMessage(PktHandler::DNS, ipc);
 }
 
@@ -691,16 +704,16 @@ void DnsProto::SendDnsUpdateIpc(AgentDnsXmppChannel *channel) {
     agent_->pkt()->pkt_handler()->SendMessage(PktHandler::DNS, ipc);
 }
 
-void DnsProto::AddDnsQuery(uint16_t xid, DnsHandler *handler) {
-    dns_query_map_.insert(DnsBindQueryPair(xid, handler));
+void DnsProto::AddDnsQuery(DnsResolverKey key, DnsHandler *handler) {
+    dns_query_map_.insert(DnsBindQueryPair(key, handler));
 }
 
-void DnsProto::DelDnsQuery(uint16_t xid) {
-    dns_query_map_.erase(xid);
+void DnsProto::DelDnsQuery(DnsResolverKey key) {
+    dns_query_map_.erase(key);
 }
 
-bool DnsProto::IsDnsQueryInProgress(uint16_t xid) {
-    return dns_query_map_.find(xid) != dns_query_map_.end();
+bool DnsProto::IsDnsQueryInProgress(DnsResolverKey key) {
+    return dns_query_map_.find(key) != dns_query_map_.end();
 }
 
 bool DnsProto::IsDnsHandlerInUse(DnsHandler *handler) {
@@ -724,23 +737,23 @@ void DnsProto::DelDnsQueryHandler(DnsHandler *handler) {
     }
 }
 
-DnsHandler *DnsProto::GetDnsQueryHandler(uint16_t xid) {
-    DnsBindQueryMap::iterator it = dns_query_map_.find(xid);
+DnsHandler *DnsProto::GetDnsQueryHandler(DnsResolverKey key) {
+    DnsBindQueryMap::iterator it = dns_query_map_.find(key);
     if (it != dns_query_map_.end())
         return it->second;
     return NULL;
 }
 
-void DnsProto::AddDnsQueryIndex(uint16_t xid, int16_t srv_idx) {
-    dns_query_index_map_.insert(DnsBindQueryIndexPair(xid, srv_idx));
+void DnsProto::AddDnsQueryIndex(DnsResolverKey key, int16_t srv_idx) {
+    dns_query_index_map_.insert(DnsBindQueryIndexPair(key, srv_idx));
 }
 
-void DnsProto::DelDnsQueryIndex(uint16_t xid) {
-    dns_query_index_map_.erase(xid);
+void DnsProto::DelDnsQueryIndex(DnsResolverKey key) {
+    dns_query_index_map_.erase(key);
 }
 
-int16_t DnsProto::GetDnsQueryServerIndex(uint16_t xid) {
-    DnsBindQueryIndexMap::iterator it = dns_query_index_map_.find(xid);
+int16_t DnsProto::GetDnsQueryServerIndex(DnsResolverKey key) {
+    DnsBindQueryIndexMap::iterator it = dns_query_index_map_.find(key);
     if (it != dns_query_index_map_.end())
         return it->second;
     return -1;
