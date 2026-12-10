@@ -82,6 +82,7 @@
             "controller/src/control-node",
             "controller/src/dns",
             "controller/src/ifmap",
+            "controller/src/rolling_apply",
             "controller/src/xmpp",
             "src/contrail-common/config-client-mgr"
         ],
@@ -92,6 +93,7 @@
             "controller/src/control-node:test",
             "controller/src/dns:test",
             "controller/src/ifmap:test",
+            "controller/src/rolling_apply:test",
             "controller/src/xmpp:test",
             "src/contrail-common/config-client-mgr:test"
         ],
@@ -235,6 +237,7 @@
           "controller/src/dns:test",
           "controller/src/ifmap:test",
           "controller/src/net:test",
+          "controller/src/rolling_apply:test",
           "controller/src/xmpp:test",
           "controller/src/ksync:test",
           "src/contrail-analytics/contrail-collector:test",
@@ -258,6 +261,7 @@
           "controller/src/dns:test",
           "controller/src/ifmap:test",
           "controller/src/net:test",
+          "controller/src/rolling_apply:test",
           "controller/src/xmpp:test",
           "src/contrail-api-client/api-lib:test",
           "controller/src/config/api-server:test",

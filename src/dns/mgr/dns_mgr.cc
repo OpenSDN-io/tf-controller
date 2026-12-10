@@ -515,8 +515,15 @@ bool DnsManager::ResendRecordsinBatch() {
         it = pending_map_.lower_bound(start_index);
     }
 
+    // Until named has loaded the latest configuration (it may wait for its
+    // turn) it refuses records of new views and zones: keep resending them
+    // without counting.
+    NamedConfig *ncfg = NamedConfig::GetNamedConfigObject();
+    bool reconfig_pending = ncfg && ncfg->IsReconfigPending();
+
     for (; it != pending_map_.end() ; ) {
-         if (it->second.retransmit_count > named_max_retransmissions_) {
+         if (!reconfig_pending &&
+             it->second.retransmit_count > named_max_retransmissions_) {
              DNS_BIND_TRACE(DnsBindTrace, "DNS records max retransmits reached;"
                             << "no more retransmission; xid = " << it->first);
 
@@ -529,7 +536,9 @@ bool DnsManager::ResendRecordsinBatch() {
              pending_map_.erase(it++);
          } else {
              sent_count++;
-             it->second.retransmit_count++;
+             if (!reconfig_pending) {
+                 it->second.retransmit_count++;
+             }
              SendRetransmit(it->first, it->second.op, it->second.view,
                             it->second.zone, it->second.items,
                             it->second.retransmit_count);

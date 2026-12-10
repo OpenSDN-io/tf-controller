@@ -341,6 +341,19 @@ int main(int argc, char *argv[]) {
                            options.named_max_cache_size(),
                            options.named_max_retransmissions(),
                            options.named_retransmission_interval());
+    if (!options.rolling_apply_zookeeper_servers().empty()) {
+        NamedConfig::GetNamedConfigObject()->EnableRollingReconfig(
+            options.rolling_apply_zookeeper_servers(),
+            options.rolling_apply_group(), options.hostname(),
+            options.dns_server_port());
+        DNS_OPERATIONAL_LOG(
+            g_vns_constants.CategoryNames.find(Category::DNSAGENT)->second,
+            SandeshLevel::SYS_NOTICE,
+            "named is reconfigured in turns with the other DNS servers "
+            "(ZooKeeper " + options.rolling_apply_zookeeper_servers() +
+            (options.rolling_apply_group().empty() ? std::string() :
+             ", group " + options.rolling_apply_group()) + ")");
+    }
     DnsConfigParser parser(&config_db);
     parser.Parse(FileRead(options.config_file()));
 

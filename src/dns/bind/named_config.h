@@ -6,11 +6,15 @@
 #ifndef dns_named_config_h_
 #define dns_named_config_h_
 
+#include <functional>
 #include <iostream>
 #include <fstream>
 #include <set>
 #include <string>
 #include <base/timer.h>
+
+class NamedReconfigurer;
+class RollingLock;
 
 class BindStatus {
 public:
@@ -74,13 +78,13 @@ public:
                 const std::string& named_max_cache_size) :
         file_(), named_log_file_(named_log_file), rndc_secret_(rndc_secret),
         named_max_cache_size_(named_max_cache_size),
-        reset_flag_(false), all_zone_files_(false) {
+        reset_flag_(false), all_zone_files_(false), reconfigurer_(NULL) {
             named_config_dir_ = named_config_dir + "/";
             named_config_file_ = named_config_dir_ + named_config_file;
             rndc_config_file_ = named_config_dir_ + rndc_config_file;
     }
 
-    virtual ~NamedConfig() { singleton_ = NULL; }
+    virtual ~NamedConfig();
     static NamedConfig *GetNamedConfigObject() { return singleton_; }
     static void Init(const std::string& named_config_dir,
                      const std::string& named_config_file,
@@ -111,8 +115,23 @@ public:
     const std::string &named_sessionkey_file() const {
         return named_sessionkey_file_;
     }
+    // Reconfigure named in turns with the other DNS servers of group, see
+    // bind/named_reconfig.h.
+    void EnableRollingReconfig(const std::string &zookeeper_servers,
+                               const std::string &group,
+                               const std::string &hostname, int named_port);
+    // named has not loaded the latest configuration, or does not answer
+    // again yet. Any thread.
+    bool IsReconfigPending() const;
 
 protected:
+    // For tests; takes ownership of lock, ready may be empty.
+    void EnableRollingReconfig(
+        RollingLock *lock,
+        const std::function<bool(const std::function<bool()> &, int,
+                                 std::string *)> &ready);
+    virtual std::string GetApplyCommand(bool *helper_script) const;
+    void ApplyNamedConf();  // now, in this thread
     void CreateRndcConf();
     void CreateNamedConf(const VirtualDnsConfig *updated_vdns);
     void WriteOptionsConfig();
@@ -145,6 +164,7 @@ protected:
     std::string default_forwarders_;
     bool reset_flag_;
     bool all_zone_files_;
+    NamedReconfigurer *reconfigurer_;   // NULL: reconfigure at once
     static NamedConfig *singleton_;
 };
 

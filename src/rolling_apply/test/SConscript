@@ -1,0 +1,30 @@
+#
+# Copyright Contributors to the OpenSDN project
+#
+
+# -*- mode: python; -*-
+
+Import('BuildEnv')
+env = BuildEnv.Clone()
+
+env.Append(LIBPATH = env['TOP'] + '/rolling_apply')
+env.Append(CCFLAGS = ['-DTHREADED', '-DHAVE_OPENSSL_H'])
+
+env.Prepend(LIBS = ['gunit', 'rolling_apply', 'zookeeper_mt'])
+
+zk_lock_test = env.UnitTest('zk_lock_test', ['zk_lock_test.cc'])
+env.Alias('src/rolling_apply:zk_lock_test', zk_lock_test)
+
+rolling_applier_test = env.UnitTest('rolling_applier_test',
+                                    ['rolling_applier_test.cc'])
+env.Alias('src/rolling_apply:rolling_applier_test', rolling_applier_test)
+
+test_suite = [
+    rolling_applier_test,
+    zk_lock_test,
+]
+
+test = env.TestSuite('rolling-apply-test', test_suite)
+env.Alias('controller/src/rolling_apply:test', test)
+
+Return('test_suite')

@@ -24,6 +24,7 @@ subdirs = [
     'dns',
     'ifmap',
     'net',
+    'rolling_apply',
     'route',
     'sandesh',
     'xml',

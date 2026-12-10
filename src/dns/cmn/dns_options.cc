@@ -5,6 +5,7 @@
 
 #include <boost/asio/ip/host_name.hpp>
 #include <boost/functional/hash.hpp>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 
@@ -205,12 +206,41 @@ void Options::Initialize(EventManager &evm,
              opt::value<string>()->default_value(
              "/etc/contrail/ssl/certs/ca-cert.pem"),
              "XMPP CA ssl certificate")
+
+        ("ROLLING_APPLY.zookeeper_server_list",
+             opt::value<string>()->default_value(""),
+             "ZooKeeper servers (ip1:port1,ip2:port2) for reconfiguring "
+             "named in turns with the other DNS servers; empty: the config "
+             "database hosts, port 2181")
+        ("ROLLING_APPLY.group",
+             opt::value<string>()->default_value(""),
+             "Group of DNS servers that take turns, e.g. the subcluster; "
+             "empty: all")
         ;
 
     sandesh::options::AddOptions(&config, &sandesh_config_);
 
     config_file_options_.add(config);
     cmdline_options.add(generic).add(config);
+}
+
+std::string Options::ZooKeeperServers(
+    const std::vector<std::string> &config_db_servers) {
+    std::string servers;
+    for (std::string host : config_db_servers) {
+        if (!host.empty() && host[0] == '[') {
+            host = host.substr(1, host.find(']') - 1);
+        } else if (std::count(host.begin(), host.end(), ':') == 1) {
+            host.resize(host.find(':'));
+        }
+        const std::string server = host + ":2181";
+        if (host.empty() ||
+            ("," + servers + ",").find("," + server + ",") != string::npos) {
+            continue;
+        }
+        servers += (servers.empty() ? "" : ",") + server;
+    }
+    return servers;
 }
 
 uint32_t Options::GenerateHash(const std::vector<std::string> &list) {
@@ -293,6 +323,10 @@ void Options::Process(int argc, char *argv[],
                         "DEFAULT.named_max_retransmissions");
     GetOptValue<uint16_t>(var_map, named_retransmission_interval_,
                         "DEFAULT.named_retransmission_interval");
+    GetOptValue<string>(var_map, rolling_apply_zookeeper_servers_,
+                        "ROLLING_APPLY.zookeeper_server_list");
+    GetOptValue<string>(var_map, rolling_apply_group_,
+                        "ROLLING_APPLY.group");
 
     GetOptValue<string>(var_map, host_ip_, "DEFAULT.hostip");
     GetOptValue<string>(var_map, hostname_, "DEFAULT.hostname");
@@ -316,6 +350,11 @@ void Options::Process(int argc, char *argv[],
     GetOptValue< vector<string> >(var_map,
                                   configdb_options_.config_db_server_list,
                                   "CONFIGDB.config_db_server_list");
+    // ZooKeeper runs on the config database nodes.
+    if (rolling_apply_zookeeper_servers_.empty()) {
+        rolling_apply_zookeeper_servers_ =
+            ZooKeeperServers(configdb_options_.config_db_server_list);
+    }
     GetOptValue<string>(var_map,
                      configdb_options_.config_db_username,
                      "CONFIGDB.config_db_username");

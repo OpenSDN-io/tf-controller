@@ -61,6 +61,9 @@ TEST_F(OptionsTest, NoArguments) {
     EXPECT_EQ(options_.rndc_config_file(), "contrail-rndc.conf");
     EXPECT_EQ(options_.rndc_secret(), "xvysmOR8lnUQRBcunkC6vg==");
     EXPECT_EQ(options_.named_max_cache_size(), "32M");
+    // ZooKeeper on the config database host.
+    EXPECT_EQ(options_.rolling_apply_zookeeper_servers(), host_ip_ + ":2181");
+    EXPECT_EQ(options_.rolling_apply_group(), "");
     EXPECT_EQ(options_.hostname(), hostname_);
     EXPECT_EQ(options_.host_ip(), host_ip_);
     EXPECT_EQ(options_.http_server_port(), default_http_server_port);
@@ -270,6 +273,10 @@ TEST_F(OptionsTest, CustomConfigFile) {
         "rabbitmq_user=test-user\n"
         "rabbitmq_password=test-password\n"
         "\n"
+        "[ROLLING_APPLY]\n"
+        "zookeeper_server_list=10.1.1.1:2181,10.1.1.2:2181\n"
+        "group=sc-east\n"
+        "\n"
         "[SANDESH]\n"
         "disable_object_logs=0\n"
         "\n";
@@ -302,6 +309,9 @@ TEST_F(OptionsTest, CustomConfigFile) {
     EXPECT_EQ(options_.named_log_file(), "/etc/contrail/dns/named.log");
     EXPECT_EQ(options_.rndc_config_file(), "file.rndc");
     EXPECT_EQ(options_.rndc_secret(), "abcd123");
+    EXPECT_EQ(options_.rolling_apply_zookeeper_servers(),
+              "10.1.1.1:2181,10.1.1.2:2181");
+    EXPECT_EQ(options_.rolling_apply_group(), "sc-east");
     EXPECT_EQ(options_.hostname(), "test");
     EXPECT_EQ(options_.host_ip(), "1.2.3.4");
     EXPECT_EQ(options_.http_server_port(), 800);
@@ -500,6 +510,20 @@ TEST_F(OptionsTest, OverrideConfigdbOptionsFromCommandLine) {
     config_db_server_list.push_back("20.1.1.2:100");
     TASK_UTIL_EXPECT_VECTOR_EQ(config_db_server_list,
                      options_.config_db_server_list());
+    EXPECT_EQ(options_.rolling_apply_zookeeper_servers(),
+              "20.1.1.1:2181,20.1.1.2:2181");
+}
+
+TEST_F(OptionsTest, ZooKeeperServersFromConfigDbServers) {
+    vector<string> servers;
+    servers.push_back("10.0.0.1:9041");
+    servers.push_back("10.0.0.1:9042");
+    servers.push_back("config-db-2");
+    servers.push_back("[fd00::3]:9041");
+    servers.push_back("");
+    EXPECT_EQ(Options::ZooKeeperServers(servers),
+              "10.0.0.1:2181,config-db-2:2181,fd00::3:2181");
+    EXPECT_EQ(Options::ZooKeeperServers(vector<string>()), "");
 }
 
 TEST_F(OptionsTest, CustomConfigDBFileAndOverrideFromCommandLine) {

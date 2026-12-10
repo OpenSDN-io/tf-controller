@@ -37,6 +37,17 @@ public:
     const uint16_t named_retransmission_interval() {
         return named_retransmission_interval_;
     }
+    // [ROLLING_APPLY] zookeeper_server_list, by default the config database
+    // hosts on the ZooKeeper port.
+    const std::string & rolling_apply_zookeeper_servers() const {
+        return rolling_apply_zookeeper_servers_;
+    }
+    // "10.0.0.1:9042 [fd00::1]:9042" -> "10.0.0.1:2181,fd00::1:2181"
+    static std::string ZooKeeperServers(
+        const std::vector<std::string> &config_db_servers);
+    const std::string & rolling_apply_group() const {
+        return rolling_apply_group_;
+    }
     std::string hostname() const { return hostname_; }
     std::string host_ip() const { return host_ip_; }
     uint16_t http_server_port() const { return http_server_port_; }
@@ -118,6 +129,8 @@ private:
     std::string named_max_cache_size_;
     uint16_t named_max_retransmissions_;
     uint16_t named_retransmission_interval_;
+    std::string rolling_apply_zookeeper_servers_;
+    std::string rolling_apply_group_;
 
     std::string hostname_;
     std::string host_ip_;
