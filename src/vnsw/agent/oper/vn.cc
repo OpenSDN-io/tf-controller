@@ -1145,12 +1145,20 @@ VnData *VnTable::BuildData(IFMapNode *node) {
             }
 
             if (lr_vn_node && lr) {
-                autogen::IdPermsType id_perms = lr->id_perms();
-                CfgUuidSet(id_perms.uuid.uuid_mslong,
-                           id_perms.uuid.uuid_lslong,
-                           logical_router_uuid);
+                // A ConnectedVirtualNetwork link only mirrors LR interface
+                // membership in config. It must not mark this VN as owned by
+                // the LR: VxlanRoutingManager::BridgeVnNotify() returns early
+                // for any VN with a non-nil logical_router_uuid, so a bridge
+                // VN would never be mapped to the routing VRF.
                 autogen::LogicalRouterVirtualNetworkType data =
                     lr_vn_node->data();
+                if (data.logical_router_virtual_network_type !=
+                    "ConnectedVirtualNetwork") {
+                    autogen::IdPermsType id_perms = lr->id_perms();
+                    CfgUuidSet(id_perms.uuid.uuid_mslong,
+                               id_perms.uuid.uuid_lslong,
+                               logical_router_uuid);
+                }
                 if (data.logical_router_virtual_network_type ==
                     "InternalVirtualNetwork")
                 {
